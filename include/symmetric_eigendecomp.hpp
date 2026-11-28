@@ -964,7 +964,7 @@ inline std::pair<Eigen::MatrixXf, Eigen::MatrixXf> bf16_rsvd_rr_pair(
         }
     }
 
-    X_bf16.clear();
+    X_bf16.reset();
 
     {
         const auto t_fqr0 = prof ? Clock::now() : Clock::time_point{};

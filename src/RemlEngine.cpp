@@ -2584,6 +2584,7 @@ void compute_woodbury_basis(RemlCtx& ctx) {
             ctx.grm_fp16_release = nullptr;
         }
         ctx.grm_tile_reader.release();
+        ctx.grm_tile_reader_f32.release();
         ctx.grm_tile_reader = nullptr;
         ctx.grm_tile_reader_f32 = nullptr;
     };
@@ -3392,6 +3393,7 @@ void run_pcg_reml(RemlCtx& ctx,
             ctx.grm_fp16_release = nullptr;
         }
         ctx.grm_tile_reader.release();
+        ctx.grm_tile_reader_f32.release();
         ctx.grm_tile_reader = nullptr;
         ctx.grm_tile_reader_f32 = nullptr;
         ctx.grm_chunk_rows = 0;

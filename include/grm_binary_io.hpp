@@ -1057,8 +1057,8 @@ public:
         tile_scratch_f32_.resize(0, 0);
         tile_scratch_T_.resize(0, 0);
         tile_scratch_f32_T_.resize(0, 0);
-        strip_scratch_bf16_.clear();
-        strip_scratch_f32_.clear();
+        strip_scratch_bf16_.reset();
+        strip_scratch_f32_.reset();
     }
 
     // Partition analysis rows [0, n) into variable-height row bands [rs, re) so
@@ -2101,8 +2101,8 @@ public:
         tile_scratch_f64_.resize(0, 0);
         tile_scratch_f32_T_.resize(0, 0);
         tile_scratch_f64_T_.resize(0, 0);
-        strip_scratch_bf16_.clear();
-        strip_scratch_f32_.clear();
+        strip_scratch_bf16_.reset();
+        strip_scratch_f32_.reset();
     }
 
     // Fast-path transposed float32 tile: shape (ce-cs) x (re-rs) ColMajor so
@@ -3088,7 +3088,7 @@ inline void PackedGrmFp16::symm_large_k(
     AlignedRawBuffer<uint16_t, 64> X_bf16_local;
     const uint16_t* X_bf16_ptr = X_bf16_pre;
     if (use_bf16) {
-        strip_scratch_f32_.clear();
+        strip_scratch_f32_.reset();
         if (X_bf16_ptr == nullptr) {
             X_bf16_local.resize(static_cast<size_t>(n_) * static_cast<size_t>(cols));
             gcta_chunked::detail::convert_colmajor_f32_to_bf16(
@@ -3097,7 +3097,7 @@ inline void PackedGrmFp16::symm_large_k(
             X_bf16_ptr = X_bf16_local.data();
         }
     } else {
-        strip_scratch_bf16_.clear();
+        strip_scratch_bf16_.reset();
     }
 
     const int auto_H = (n_ >= 32768 && cols >= 2048) ? 16384 : 8192;
@@ -3536,7 +3536,7 @@ inline void ChunkedGrmReader::symm_large_k_stream(
     AlignedRawBuffer<uint16_t, 64> X_bf16_local;
     const uint16_t* X_bf16_ptr = X_bf16_pre;
     if (use_bf16) {
-        strip_scratch_f32_.clear();
+        strip_scratch_f32_.reset();
         if (X_bf16_ptr == nullptr) {
             X_bf16_local.resize(static_cast<size_t>(n) * static_cast<size_t>(cols));
             gcta_chunked::detail::convert_colmajor_f32_to_bf16(
@@ -3545,7 +3545,7 @@ inline void ChunkedGrmReader::symm_large_k_stream(
             X_bf16_ptr = X_bf16_local.data();
         }
     } else {
-        strip_scratch_bf16_.clear();
+        strip_scratch_bf16_.reset();
     }
 
     const int auto_H = (n >= 32768 && cols >= 2048) ? 16384 : 8192;

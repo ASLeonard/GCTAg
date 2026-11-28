@@ -121,10 +121,11 @@ template <typename T, std::size_t Align = 64>
 // AlignedRawBuffer<T, Align>
 //
 // Lightweight RAII uninitialized aligned buffer with std::vector-like
-// .data()/.size()/.resize()/.clear() plus .reset(). Never zero-fills on
-// resize (eliminating serial Core-0 page faults on multi-GB I/O or scratch
-// buffers). Note: growing beyond capacity() reallocates uninitialized storage
-// and does NOT preserve previous contents.
+// .data()/.size()/.resize() plus .reset(). Never zero-fills on resize
+// (eliminating serial Core-0 page faults on multi-GB I/O or scratch buffers).
+// Call .reset() to release the heap allocation (capacity() == 0), or
+// .resize(0) to keep capacity for reuse. Note: growing beyond capacity()
+// reallocates uninitialized storage and does NOT preserve previous contents.
 // ---------------------------------------------------------------------------
 template <typename T, std::size_t Align = 64>
 class AlignedRawBuffer {
@@ -193,8 +194,6 @@ public:
         size_ = n;
         capacity_ = n;
     }
-
-    void clear() noexcept { size_ = 0; }
 
     void reset() noexcept {
         ptr_.reset();

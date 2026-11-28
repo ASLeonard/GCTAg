@@ -311,6 +311,8 @@ public:
         fd_ = -1;
         finished_ = true;
         held_slot_ = -1;
+        slots_[0].reset();
+        slots_[1].reset();
         if (failed_) {
             std::rethrow_exception(io_error_);
         }
@@ -513,6 +515,10 @@ public:
             ::close(fd_);
         }
         fd_ = -1;
+        slots_[0].reset();
+        slots_[1].reset();
+        chunks_.clear();
+        chunks_.shrink_to_fit();
     }
 
     int fd() const noexcept { return fd_; }

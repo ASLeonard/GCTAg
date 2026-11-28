@@ -410,6 +410,15 @@ void PCAStream::run(const gcta_cli::PcaOptions& opts, const std::string& out_pre
         const bool pca_nystrom = opts.svd_method == gcta_cli::SvdMethod::Nystrom;
         if (pca_approx.has_value()) {
             if (*pca_approx == gcta_cli::PcaApprox::rSVD) {
+                auto release_grm_for_pca = [&]() {
+                    G_dense_f32.resize(0, 0);
+                    chunked_reader.release();
+                    chunked_reader_f32.release();
+                    chunked_reader = nullptr;
+                    chunked_reader_f32 = nullptr;
+                    chunked_handle.file.reset();
+                    fp16_handle.file.reset();
+                };
                 const int oversample = gcta_eigh::recommended_oversample(out_pc_num);
                 gcta_eigh::EighResultF res_f;
                 if (pca_nystrom) {
@@ -417,7 +426,12 @@ void PCAStream::run(const gcta_cli::PcaOptions& opts, const std::string& out_pre
                                 std::to_string(out_pc_num) + " may be lower than power-iteration rSVD.");
                     res_f = gcta_eigh::nystrom_symmetric_eigh<float>(apply_f32, n, out_pc_num, oversample);
                 } else {
-                    res_f = gcta_eigh::randomized_symmetric_eigh<float>(apply_f32, n, out_pc_num, oversample, svd_power_iter);
+                    const int k_ext = std::min(out_pc_num + oversample, n - 1);
+                    auto [omega, Y] = gcta_eigh::build_randomized_sketch<float>(
+                        apply_f32, n, k_ext, nullptr, /*exact_fp32=*/false);
+                    omega.resize(0, 0);
+                    res_f = gcta_eigh::power_iterate_and_project_ex<float>(
+                        apply_f32, std::move(Y), out_pc_num, svd_power_iter, {}, nullptr, release_grm_for_pca);
                 }
                 G_dense_f32.resize(0, 0);
                 eval = std::move(res_f.eigenvalues);

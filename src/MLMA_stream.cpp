@@ -2709,7 +2709,7 @@ StreamingReuseHandle preload_woodbury_subspace_streaming(const string& filename,
             }
             reader.stop();
         }
-        slab_f32.clear();
+        slab_f32.reset();
 
         RemlMat X_perp(n, c);
         #pragma omp parallel for schedule(static) if (static_cast<size_t>(n) * static_cast<size_t>(c) >= 65536)

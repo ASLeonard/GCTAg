@@ -1205,6 +1205,86 @@ def main():
             capture_output=True, text=True,
         )
         assert bad_fisher.returncode != 0, "Expected --reml-pcg + --reml-alg 1 rejection"
+
+        # Verify zero-cost tr(V^-1 K) tail calibration for --reml-pcg Stage-4 MLMA
+        test_ex_reml = os.path.join(work, "c4_test_exact")
+        test_ex_mlma = os.path.join(work, "c4_test_exact_mlma")
+        test_pcg_reml = os.path.join(work, "c4_test_pcg100")
+        test_pcg_mlma = os.path.join(work, "c4_test_pcg100_mlma")
+        must_run(
+            [
+                NEW_BIN, "reml",
+                "--fam", test_bfile + ".fam",
+                "--pheno", test_bfile + ".phen",
+                "--grm", test_grm,
+                "--grm-fp16",
+                "--threads", "4",
+                "--out", test_ex_reml,
+            ],
+            "reml test exact fp16 for pcg cal",
+        )
+        must_run(
+            [
+                NEW_BIN, "mlma",
+                "--bfile", test_bfile,
+                "--pheno", test_bfile + ".phen",
+                "--load-reml", test_ex_reml + ".reml",
+                "--threads", "4",
+                "--out", test_ex_mlma,
+            ],
+            "mlma test exact fp16 for pcg cal",
+        )
+        log_test_pcg = must_run(
+            [
+                NEW_BIN, "reml",
+                "--fam", test_bfile + ".fam",
+                "--pheno", test_bfile + ".phen",
+                "--grm", test_grm,
+                "--fast",
+                "--reml-pcg", "100",
+                "--seed", "7",
+                "--threads", "4",
+                "--out", test_pcg_reml,
+            ],
+            "reml test pcg k100",
+        )
+        assert "PCG MLMA tail calibration (tr(V^-1 K))" in log_test_pcg, log_test_pcg
+        must_run(
+            [
+                NEW_BIN, "mlma",
+                "--bfile", test_bfile,
+                "--pheno", test_bfile + ".phen",
+                "--load-reml", test_pcg_reml + ".reml",
+                "--fast-mlma", "adaptive",
+                "--threads", "4",
+                "--out", test_pcg_mlma,
+            ],
+            "mlma test pcg k100 adaptive",
+        )
+        _, rows_ex_t = parse_mlma(test_ex_mlma + ".mlma")
+        _, rows_pcg_t = parse_mlma(test_pcg_mlma + ".mlma")
+        assert len(rows_ex_t) == len(rows_pcg_t) and len(rows_ex_t) > 0
+        se_ratios_t = []
+        c2_ex_list = []
+        c2_pcg_list = []
+        for rt, rc in zip(rows_ex_t, rows_pcg_t):
+            assert rt[1] == rc[1]
+            if rt[6] in ("NA", "nan") or rc[6] in ("NA", "nan") or rt[7] in ("NA", "nan") or rc[7] in ("NA", "nan"):
+                continue
+            bt, st = float(rt[6]), float(rt[7])
+            bc, sc = float(rc[6]), float(rc[7])
+            se_ratios_t.append(sc / st)
+            c2_ex_list.append((bt / st) ** 2)
+            c2_pcg_list.append((bc / sc) ** 2)
+        se_ratios_t.sort()
+        med_se_ratio_t = se_ratios_t[len(se_ratios_t) // 2]
+        assert 0.99 <= med_se_ratio_t <= 1.01, f"Calibrated PCG SE ratio out of range: {med_se_ratio_t}"
+        mx_t = sum(c2_ex_list) / len(c2_ex_list)
+        my_t = sum(c2_pcg_list) / len(c2_pcg_list)
+        sxx_t = sum((v - mx_t) ** 2 for v in c2_ex_list)
+        sxy_t = sum((vx - mx_t) * (vy - my_t) for vx, vy in zip(c2_ex_list, c2_pcg_list))
+        chi2_slope_t = sxy_t / sxx_t
+        assert 0.97 <= chi2_slope_t <= 1.03, f"Calibrated PCG chi2 OLS slope out of range: {chi2_slope_t}"
         print("  PASS reml_pcg_exact_woodbury_preconditioned")
 
         # 8. Automatic sample-order alignment for permuted GRMs (--grm-fp16 & --grm-chunked-budget)

@@ -3982,6 +3982,11 @@ void run_pcg_reml(RemlCtx& ctx,
     RemlVec XtWy(c), b_hat(c), Py(n);
     RemlMat KPy_fallback;
 
+    const double tr_K_perp = std::max(0.0, trace_K_full - tr_b);
+    double last_cv_diff_K_mean = 0.0;
+    double last_sig2_eff_it = 0.0;
+    bool   have_last_cv_K = false;
+
     for (iter = 0; iter < ctx.reml_max_iter; ++iter) {
         if (iter == 0) {
             prev_varcmp = varcomp_init;
@@ -4061,6 +4066,11 @@ void run_pcg_reml(RemlCtx& ctx,
         RemlVec tr_PA(m);
         tr_PA(0) = tr_MinvK + cv_diff_K / static_cast<double>(kTrProbes) - fe_tr_K;
         tr_PA(1) = tr_Minv  + cv_diff_I / static_cast<double>(kTrProbes) - fe_tr_I;
+        if (use_wb_precond && sig2_eff_it > 0.0) {
+            last_cv_diff_K_mean = cv_diff_K / static_cast<double>(kTrProbes);
+            last_sig2_eff_it    = sig2_eff_it;
+            have_last_cv_K      = true;
+        }
 
         // F0 = K * Py = ((y - r_y) - (X - r_X) b_hat - se2 * Py) / sg2 when |sg2| >= 1e-8.
         RemlMat F_hi(n, 2);
@@ -4222,7 +4232,32 @@ void run_pcg_reml(RemlCtx& ctx,
     ctx.Vi_use_woodbury_basis = true;
     ctx.wb_unrotated = true;
     ctx.wb_uk_is_prebaked_wk = false;
-    ctx.sigma2_eff = std::max(1.0e-12, varcmp[1] + std::max(0.0, varcmp[0]) * lambda_tail);
+    {
+        const double sg2_fin = varcmp[0];
+        const double se2_fin = varcmp[1];
+        const double sig2_eff_raw = std::max(1.0e-12, se2_fin + std::max(0.0, sg2_fin) * lambda_tail);
+        double lambda_tail_mlma = lambda_tail;
+        double sig2_eff_mlma    = sig2_eff_raw;
+        if (have_last_cv_K && sg2_fin > 1.0e-12 && se2_fin > 0.0 &&
+            tr_K_perp > 1.0e-6 * std::max(1.0, trace_K_full) &&
+            last_cv_diff_K_mean < 0.0) {
+            const double tr_MinvK_perp = tr_K_perp / last_sig2_eff_it;
+            const double tr_ViK_perp   = tr_MinvK_perp + last_cv_diff_K_mean;
+            if (tr_MinvK_perp > 0.0 && tr_ViK_perp > 0.1 * tr_MinvK_perp) {
+                const double tail_scale = tr_MinvK_perp / tr_ViK_perp;
+                sig2_eff_mlma    = sig2_eff_raw * tail_scale;
+                lambda_tail_mlma = (sig2_eff_mlma - se2_fin) / sg2_fin;
+                std::ostringstream oss;
+                oss << "PCG MLMA tail calibration (tr(V^-1 K)): sigma2_eff "
+                    << sig2_eff_raw << " -> " << sig2_eff_mlma
+                    << " (lambda_tail " << lambda_tail << " -> " << lambda_tail_mlma
+                    << ", scale=" << tail_scale << ").";
+                LOGGER.i(0, oss.str());
+            }
+        }
+        ctx.lambda_tail = lambda_tail_mlma;
+        ctx.sigma2_eff  = sig2_eff_mlma;
+    }
 
     if (ctx.reml_profile) {
         ctx.reml_ai_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ai0).count();

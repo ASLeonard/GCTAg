@@ -688,7 +688,7 @@ private:
                                 : (job_first_aligned + (t - 1ULL) * kWorkUnitBytes);
                             const uint64_t se = (t == 0)
                                 ? job_first_aligned
-                                : std::min(job_r_end_aligned, sb + kWorkUnitBytes);
+                                : std::min<uint64_t>(job_r_end_aligned, sb + kWorkUnitBytes);
                             if (sb < se) {
                                 read_slice(sb, se);
                             }
@@ -720,7 +720,7 @@ private:
                 void run_parallel(int W, char* buf, uint64_t r_beg, uint64_t f_end,
                                   uint64_t mid_beg, uint64_t r_end_aligned) {
                     constexpr uint64_t kWorkUnitBytes = 16ULL << 20;
-                    const uint64_t first_aligned = std::min(
+                    const uint64_t first_aligned = std::min<uint64_t>(
                         r_end_aligned,
                         ((mid_beg + kWorkUnitBytes - 1ULL) / kWorkUnitBytes) * kWorkUnitBytes);
                     const uint64_t rem = (r_end_aligned > first_aligned) ? (r_end_aligned - first_aligned) : 0ULL;

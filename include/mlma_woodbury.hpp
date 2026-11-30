@@ -632,22 +632,13 @@ inline uint64_t detect_available_memory_bytes()
 
 // Auto-enable AOCL pre-reordering of q_uk when multiple SNP blocks amortize the
 // one-time reorder cost and remaining headroom exceeds 2x reorder size + 2 GiB.
-// At >= 64 threads with large SNP blocks (>= 8192), AOCL-DLP mem_format_b='r'
-// drops ~20 active cores and slows GEMM wall time by ~8-10% while doubling Q
-// RSS, so keep auto reorder off there (explicit --mlma-reorder-q on overrides).
+// At 192c (FLECKVIEH.HD, N=885k, k=20k), Q_reordered cuts full-genome GEMM by
+// ~71 s (-56.7 s wall) vs dynamic Q packing.
 inline bool should_auto_reorder_woodbury_uk(
     const QuantizedWoodburyUk& q_uk,
     uint32_t total_m,
     int block_size)
 {
-    const int max_threads =
-    #ifdef _OPENMP
-        std::max(1, omp_get_max_threads());
-    #else
-        1;
-    #endif
-    if (max_threads >= 64 && block_size >= 8192) return false;
-
     const uint64_t reord_bytes = static_cast<uint64_t>(estimate_quantized_woodbury_reorder_bytes(q_uk));
     if (reord_bytes == 0) return false;
     const uint64_t bs = static_cast<uint64_t>(std::max(1, block_size));

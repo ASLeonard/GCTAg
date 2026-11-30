@@ -54,7 +54,7 @@ enum class MlmaReorderPolicy { Auto = 0, Off = 1, On = 2 };
 
 struct MlmaTuningOptions {
     int p_budget_mb = 0;         // 0 = auto (576 MiB baseline + headroom-aware 1-pass)
-    int q_rows = 0;              // 0 = auto (scales 8k..32k with thread count & RAM)
+    int q_rows = 0;              // 0 = auto (8192, L3-resident per CCD)
     int snp_tile = 0;            // 0 = auto from p_budget_mb
     MlmaReorderPolicy reorder_q = MlmaReorderPolicy::Auto;
     int block_size = 0;          // 0 = auto from --stream-budget / resolve_mlma_block_size
@@ -66,10 +66,13 @@ struct MlmaTuningOptions {
 
 struct MlmaProfileStats {
     double reml_load_s = 0.0;
+    double reml_io_wait_s = 0.0;
+    double reml_unpack_s = 0.0;
     double q_build_s = 0.0;
     double q_reorder_s = 0.0;
     double decode_s = 0.0;
     double xvx_gemm_s = 0.0;
+    double refine_gemm_s = 0.0;
     double xvx_reduce_s = 0.0;
     double format_write_s = 0.0;
     uint64_t blocks = 0;
@@ -78,6 +81,9 @@ struct MlmaProfileStats {
     uint64_t refined_snps = 0;
     int q_tiles = 0;
     int block_size = 0;
+    int reml_direct_io = 0;
+    int reml_io_threads = 0;
+    int reml_slot_mb = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -626,11 +632,22 @@ inline uint64_t detect_available_memory_bytes()
 
 // Auto-enable AOCL pre-reordering of q_uk when multiple SNP blocks amortize the
 // one-time reorder cost and remaining headroom exceeds 2x reorder size + 2 GiB.
+// At >= 64 threads with large SNP blocks (>= 8192), AOCL-DLP mem_format_b='r'
+// drops ~20 active cores and slows GEMM wall time by ~8-10% while doubling Q
+// RSS, so keep auto reorder off there (explicit --mlma-reorder-q on overrides).
 inline bool should_auto_reorder_woodbury_uk(
     const QuantizedWoodburyUk& q_uk,
     uint32_t total_m,
     int block_size)
 {
+    const int max_threads =
+    #ifdef _OPENMP
+        std::max(1, omp_get_max_threads());
+    #else
+        1;
+    #endif
+    if (max_threads >= 64 && block_size >= 8192) return false;
+
     const uint64_t reord_bytes = static_cast<uint64_t>(estimate_quantized_woodbury_reorder_bytes(q_uk));
     if (reord_bytes == 0) return false;
     const uint64_t bs = static_cast<uint64_t>(std::max(1, block_size));
@@ -643,26 +660,16 @@ inline bool should_auto_reorder_woodbury_uk(
 }
 
 // Resolve max q_rows per Q tile: explicit override (> 0) clamps to [256, 65536]
-// rounded to 64 rows; auto (<= 0) uses 32768 on high-core high-RAM nodes
-// (8 * NC=4096) so k_lo fits in 1 tile, stepping down to 16384 or 8192.
+// rounded to 64 rows; auto (<= 0) returns 8192 so P_i32 stays L3-resident per CCD.
 inline int resolve_mlma_q_rows(int requested_q_rows)
 {
     if (requested_q_rows > 0) {
         return std::clamp(((requested_q_rows + 63) / 64) * 64, 256, 65536);
     }
-    const int max_t =
-    #ifdef _OPENMP
-        std::max(1, omp_get_max_threads());
-    #else
-        1;
-    #endif
-    const uint64_t avail = detect_available_memory_bytes();
-    if (max_t >= 64 && avail >= (64ULL << 30)) return 32768;
-    if (max_t >= 64 && avail >= (24ULL << 30)) return 16384;
     return 8192;
 }
 
-// Allocate NC=4096-aligned, 64-row-aligned, 4K-alias-free Q tiles covering [0, k)
+// Allocate balanced, 64-row-aligned, 4K-alias-free Q tiles covering [0, k)
 // for the chosen FastMlmaMode. Returns k_hi (the split boundary between 2-slice and 1-slice rows).
 inline int populate_quantized_woodbury_tiles(
     QuantizedWoodburyUk& out,
@@ -690,9 +697,10 @@ inline int populate_quantized_woodbury_tiles(
     auto push_tiles = [&](int beg, int end, bool is_2slice) {
         const int total = end - beg;
         if (total <= 0) return;
-        const int rc_max = is_2slice ? std::max(1, capped_q_rows / 2) : capped_q_rows;
-        const int nc_rc  = is_2slice ? 2048 : 4096;
-        const int full_rc = (rc_max >= nc_rc) ? ((rc_max / nc_rc) * nc_rc) : rc_max;
+        const int rc_max  = is_2slice ? std::max(1, capped_q_rows / 2) : capped_q_rows;
+        const int num_t   = (total + rc_max - 1) / rc_max;
+        const int rc_unit = is_2slice ? 32 : 64;
+        const int total_u = (total + rc_unit - 1) / rc_unit;
         int r_cur = beg;
         auto append_tile = [&](int rc) {
             QuantizedWoodburyTile t;
@@ -725,10 +733,14 @@ inline int populate_quantized_woodbury_tiles(
             out.tiles.push_back(std::move(t));
             r_cur += rc;
         };
+        for (int ti = 0; ti < num_t && r_cur < end; ++ti) {
+            const int u_this  = (total_u / num_t) + (ti < (total_u % num_t) ? 1 : 0);
+            const int rem     = end - r_cur;
+            const int rc_want = (ti + 1 == num_t) ? rem : std::min(rem, std::max(rc_unit, u_this * rc_unit));
+            append_tile(std::clamp(rc_want, 1, rc_max));
+        }
         while (r_cur < end) {
-            const int rem = end - r_cur;
-            const int rc = (rem > rc_max) ? full_rc : rem;
-            append_tile(rc);
+            append_tile(std::min(rc_max, end - r_cur));
         }
     };
     if (k_hi > 0) push_tiles(0, k_hi, true);
@@ -2162,7 +2174,7 @@ inline void woodbury_xvx_diag_block_fast_i8(
     const std::vector<float>& x_norm_v,
     const std::vector<std::vector<int>>& snp_miss_samples,
     Eigen::VectorXf& xvx_diag,
-    AlignedRawBuffer<int32_t, 64>& P_i32,
+    HugeAlignedBuffer<int32_t>& P_i32,
     std::vector<float>& scratch_A_f32,
     std::vector<float>& scratch_B_f32,
     std::vector<float>& scratch_C_f32,
@@ -2235,7 +2247,7 @@ inline void woodbury_xvx_diag_block_fast_i8(
         eff_p_budget_bytes = static_cast<size_t>(std::max(16, p_budget_mb)) << 20;
     } else {
         const size_t one_pass_bytes = max_ldP_block * static_cast<size_t>(bs) * sizeof(int32_t);
-        if (one_pass_bytes > eff_p_budget_bytes && one_pass_bytes <= (8192ULL << 20)) {
+        if (one_pass_bytes > eff_p_budget_bytes && one_pass_bytes <= (2048ULL << 20)) {
             const uint64_t avail = detect_available_memory_bytes();
             constexpr uint64_t kReserve = 8ULL << 30;
             if (avail > kReserve + 2ULL * static_cast<uint64_t>(one_pass_bytes)) {
@@ -2477,8 +2489,8 @@ inline void refine_adaptive_batch_fast_i8(
     const std::vector<std::vector<int>>& cand_miss,
     bool batch_has_miss,
     std::vector<float>& cand_xvx_out,
-    AlignedRawBuffer<int32_t, 64>& P_hi_cand,
-    AlignedRawBuffer<int32_t, 64>& P_lo_cand,
+    HugeAlignedBuffer<int32_t>& P_hi_cand,
+    HugeAlignedBuffer<int32_t>& P_lo_cand,
     AlignedRawBuffer<int32_t, 64>& miss_acc_buf,
     std::vector<float>& scratch_A_f32,
     std::vector<float>& scratch_B_f32,
@@ -2583,6 +2595,7 @@ inline void refine_adaptive_batch_fast_i8(
             if (prof) {
                 const double gs = std::chrono::duration<double>(Clock::now() - t_g0).count();
                 prof->xvx_gemm_s += gs;
+                prof->refine_gemm_s += gs;
                 refine_gemm_s += gs;
             }
 
@@ -2675,9 +2688,9 @@ inline void refine_adaptive_candidates_fast_i8(
     const std::vector<double>& ukx_norm_sq_hi,
     Eigen::VectorXf& xvx_diag,
     bool block_has_miss,
-    AlignedRawBuffer<int8_t, 64>& cand_G_buf,
-    AlignedRawBuffer<int32_t, 64>& P_hi_cand,
-    AlignedRawBuffer<int32_t, 64>& P_lo_cand,
+    HugeAlignedBuffer<int8_t>& cand_G_buf,
+    HugeAlignedBuffer<int32_t>& P_hi_cand,
+    HugeAlignedBuffer<int32_t>& P_lo_cand,
     AlignedRawBuffer<int32_t, 64>& miss_acc_buf,
     std::vector<float>& scratch_A_f32,
     std::vector<float>& scratch_B_f32,

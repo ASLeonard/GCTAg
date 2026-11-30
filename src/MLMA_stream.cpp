@@ -752,7 +752,8 @@ RemlState readRemlState(const string& filename, bool no_adj_covar,
                         const Eigen::MatrixXd& X_design,
                         const Eigen::VectorXf& w_sqrt,
                         size_t tun3_slot_bytes = (256ULL << 20),
-                        int max_q_rows = 0)
+                        int max_q_rows = 0,
+                        MlmaProfileStats* prof = nullptr)
 {
     ScopedFd fd(::open(filename.c_str(), O_RDONLY));
     if (!fd) LOGGER.e(0, "Cannot open file [" + filename + "].");
@@ -1332,11 +1333,15 @@ RemlState readRemlState(const string& filename, bool no_adj_covar,
 
     const size_t raw_tun3_bytes = static_cast<size_t>(k) * static_cast<size_t>(n) * sizeof(uint16_t);
     size_t eff_tun3_slot_bytes = tun3_slot_bytes;
-    if (tun3_slot_bytes == (256ULL << 20) && raw_tun3_bytes >= (4ULL << 30) &&
-        detect_available_memory_bytes() >= (32ULL << 30)) {
-        eff_tun3_slot_bytes = 512ULL << 20;
+    if (tun3_slot_bytes == (256ULL << 20) && raw_tun3_bytes >= (4ULL << 30)) {
+        const uint64_t avail = detect_available_memory_bytes();
+        if (raw_tun3_bytes >= (8ULL << 30) && avail >= (32ULL << 30)) {
+            eff_tun3_slot_bytes = 2048ULL << 20;
+        } else if (avail >= (32ULL << 30)) {
+            eff_tun3_slot_bytes = 512ULL << 20;
+        }
     }
-    const size_t kTun3SlotBytes = std::clamp<size_t>(eff_tun3_slot_bytes, 1ULL << 20, 512ULL << 20);
+    const size_t kTun3SlotBytes = std::clamp<size_t>(eff_tun3_slot_bytes, 1ULL << 20, 4096ULL << 20);
     const size_t col_bytes = static_cast<size_t>(k) * sizeof(uint16_t);
     const std::vector<SampleChunk> plan = plan_sample_chunks(basis_meta.body_offset, n, col_bytes, kTun3SlotBytes);
     const int unpack_nt = std::max(1, omp_get_max_threads() - 1);
@@ -1488,18 +1493,36 @@ RemlState readRemlState(const string& filename, bool no_adj_covar,
         }
 
         std::vector<float> row_eps_sq(static_cast<size_t>(k), 0.0f);
+        if (prof) {
+            prof->reml_slot_mb = static_cast<int>(kTun3SlotBytes >> 20);
+        }
         try {
+            using Clock = std::chrono::steady_clock;
             gcta_io::AsyncSeqReader reader(tun3_fd, tun3_path, std::move(io_chunks), max_b, false);
             const int loop_unpack_nt = std::max(1, omp_get_max_threads() - reader.active_read_threads());
             const char* data = nullptr;
             size_t len = 0;
             size_t ci = 0;
-            while (reader.next_slot(data, len)) {
+            for (;;) {
+                const auto t_io0 = prof ? Clock::now() : Clock::time_point{};
+                const bool has_slot = reader.next_slot(data, len);
+                if (prof) {
+                    prof->reml_io_wait_s += std::chrono::duration<double>(Clock::now() - t_io0).count();
+                }
+                if (!has_slot) break;
+                const auto t_unp0 = prof ? Clock::now() : Clock::time_point{};
                 builder.process_sample_slab(plan[ci].s_beg, plan[ci].s_end,
                                             reinterpret_cast<const uint16_t*>(data),
                                             loop_unpack_nt);
+                if (prof) {
+                    prof->reml_unpack_s += std::chrono::duration<double>(Clock::now() - t_unp0).count();
+                }
                 reader.release_slot();
                 ++ci;
+            }
+            if (prof) {
+                prof->reml_direct_io = reader.using_direct_io() ? 1 : 0;
+                prof->reml_io_threads = reader.active_read_threads();
             }
             reader.stop();
 
@@ -3435,12 +3458,16 @@ void MLMA::run(const gcta_cli::MlmaOptions& opts, const std::string& out_prefix)
         const double total_s = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - mlma_t0).count();
         LOGGER.i(0, std::format(
-            "[mlma-profile] reml_load_s={:.3f} q_build_s={:.3f} q_reorder_s={:.3f} "
-            "decode_s={:.3f} xvx_gemm_s={:.3f} xvx_reduce_s={:.3f} format_write_s={:.3f} "
-            "total_s={:.3f} blocks={} valid_snps={} total_snps={} refined_snps={} q_tiles={} block_size={}",
-            mlma_prof.reml_load_s, mlma_prof.q_build_s, mlma_prof.q_reorder_s,
-            mlma_prof.decode_s, mlma_prof.xvx_gemm_s, mlma_prof.xvx_reduce_s,
-            mlma_prof.format_write_s, total_s, mlma_prof.blocks,
+            "[mlma-profile] reml_load_s={:.3f} reml_io_wait_s={:.3f} reml_unpack_s={:.3f} "
+            "reml_dio={} reml_io_t={} reml_slot_mb={} q_build_s={:.3f} q_reorder_s={:.3f} "
+            "decode_s={:.3f} xvx_gemm_s={:.3f} refine_gemm_s={:.3f} xvx_reduce_s={:.3f} "
+            "format_write_s={:.3f} total_s={:.3f} blocks={} valid_snps={} total_snps={} "
+            "refined_snps={} q_tiles={} block_size={}",
+            mlma_prof.reml_load_s, mlma_prof.reml_io_wait_s, mlma_prof.reml_unpack_s,
+            mlma_prof.reml_direct_io, mlma_prof.reml_io_threads, mlma_prof.reml_slot_mb,
+            mlma_prof.q_build_s, mlma_prof.q_reorder_s,
+            mlma_prof.decode_s, mlma_prof.xvx_gemm_s, mlma_prof.refine_gemm_s,
+            mlma_prof.xvx_reduce_s, mlma_prof.format_write_s, total_s, mlma_prof.blocks,
             mlma_prof.valid_snps, mlma_prof.total_snps, mlma_prof.refined_snps,
             mlma_prof.q_tiles, mlma_prof.block_size));
     };
@@ -3584,7 +3611,8 @@ void MLMA::run(const gcta_cli::MlmaOptions& opts, const std::string& out_prefix)
                                   can_stream_fast ? fast_mlma_mode : FastMlmaMode::Off,
                                   y_vec, X_design, w_sqrt,
                                   static_cast<size_t>(std::max(1, mlma_tuning.tun3_slot_mb)) << 20,
-                                  mlma_tuning.q_rows);
+                                  mlma_tuning.q_rows,
+                                  mlma_prof_ptr);
             mlma_prof.reml_load_s += std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - t_reml0).count();
             LOGGER.i(0, "REML state loaded in " + to_string(LOGGER.tp("load_reml")) + " seconds.");

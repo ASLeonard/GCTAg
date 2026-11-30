@@ -131,7 +131,7 @@ inline int resolve_mlma_block_size(int n, double budget_gb, bool use_int8_geno =
             #else
                 1;
             #endif
-            const int raw_target = std::clamp(((max_t * 256 + 4095) / 4096) * 4096, 8192, 49152);
+            const int raw_target = std::clamp(((max_t * 128 + 4095) / 4096) * 4096, 8192, 24576);
             const uint64_t avail = detect_available_memory_bytes();
             int target_cols = std::min(raw_target, 10240);
             if (avail > 0) {
@@ -672,11 +672,11 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
     Eigen::VectorXf xvx_diag(BLOCK);
     Eigen::MatrixXf UkX_scratch;
     AlignedRawBuffer<float, 64> X_panel_f32;
-    AlignedRawBuffer<int32_t, 64> P_i32;
+    HugeAlignedBuffer<int32_t> P_i32;
     AlignedRawBuffer<int32_t, 64> thr_miss_acc;
-    AlignedRawBuffer<int8_t, 64> cand_G_buf;
-    AlignedRawBuffer<int32_t, 64> P_hi_cand;
-    AlignedRawBuffer<int32_t, 64> P_lo_cand;
+    HugeAlignedBuffer<int8_t> cand_G_buf;
+    HugeAlignedBuffer<int32_t> P_hi_cand;
+    HugeAlignedBuffer<int32_t> P_lo_cand;
     std::vector<float> scratch_A_f32, scratch_B_f32, scratch_C_f32;
     std::vector<double> ukx_norm_sq(static_cast<size_t>(BLOCK), 0.0);
     std::vector<double> ukx_norm_sq_hi(static_cast<size_t>(BLOCK), 0.0);

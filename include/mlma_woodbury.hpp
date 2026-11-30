@@ -54,7 +54,7 @@ enum class MlmaReorderPolicy { Auto = 0, Off = 1, On = 2 };
 
 struct MlmaTuningOptions {
     int p_budget_mb = 0;         // 0 = auto (576 MiB baseline + headroom-aware 1-pass)
-    int q_rows = 8192;           // max q_rows per Q tile
+    int q_rows = 0;              // 0 = auto (scales 8k..32k with thread count & RAM)
     int snp_tile = 0;            // 0 = auto from p_budget_mb
     MlmaReorderPolicy reorder_q = MlmaReorderPolicy::Auto;
     int block_size = 0;          // 0 = auto from --stream-budget / resolve_mlma_block_size
@@ -364,13 +364,13 @@ struct QuantizedWoodburyTile {
     bool is_2slice = true;
     bool has_lo_refine = false;
     int q_lo_ld = 0;
-    AlignedUniquePtr<int8_t, 64> Q;                       // q_ld x n, col-major (first q_rows active)
+    HugeAlignedBuffer<int8_t> Q;                       // q_ld x n, col-major (first q_rows active)
     size_t q_bytes = 0;
-    AlignedUniquePtr<int8_t, 64> Q_lo_refine;             // q_lo_ld x n, single lo slice for Adaptive Stage 2
+    HugeAlignedBuffer<int8_t> Q_lo_refine;             // q_lo_ld x n, single lo slice for Adaptive Stage 2
     size_t q_lo_bytes = 0;
-    AlignedUniquePtr<int8_t, 64> Q_reordered;             // AOCL pre-reordered B buffer (null if unused)
+    HugeAlignedBuffer<int8_t> Q_reordered;             // AOCL pre-reordered B buffer (null if unused)
     size_t q_reordered_bytes = 0;
-    AlignedUniquePtr<int8_t, 64> Q_lo_reordered;          // AOCL pre-reordered Q_lo_refine buffer (null if unused)
+    HugeAlignedBuffer<int8_t> Q_lo_reordered;          // AOCL pre-reordered Q_lo_refine buffer (null if unused)
     size_t q_lo_reordered_bytes = 0;
     std::vector<double> alpha_hi;                         // r_count
     std::vector<double> alpha_lo;                         // (is_2slice || has_lo_refine) ? r_count : 0
@@ -412,7 +412,7 @@ inline void reorder_quantized_woodbury_uk(QuantizedWoodburyUk& q_uk, bool includ
                 static_cast<gcta_blas_int>(tile.q_rows),
                 static_cast<gcta_blas_int>(q_uk.n));
             if (sz > 0) {
-                tile.Q_reordered = make_aligned_uninitialized<int8_t, 64>(sz);
+                tile.Q_reordered = make_huge_aligned_uninitialized<int8_t>(sz);
                 if (!tile.Q_reordered) {
                     LOGGER.w(0, "Failed to allocate pre-reordered Q tile; falling back to unpacked Q.");
                 } else {
@@ -431,7 +431,7 @@ inline void reorder_quantized_woodbury_uk(QuantizedWoodburyUk& q_uk, bool includ
                 static_cast<gcta_blas_int>(tile.r_count),
                 static_cast<gcta_blas_int>(q_uk.n));
             if (sz_lo > 0) {
-                tile.Q_lo_reordered = make_aligned_uninitialized<int8_t, 64>(sz_lo);
+                tile.Q_lo_reordered = make_huge_aligned_uninitialized<int8_t>(sz_lo);
                 if (!tile.Q_lo_reordered) {
                     LOGGER.w(0, "Failed to allocate pre-reordered Q_lo_refine tile; falling back to unpacked Q_lo_refine.");
                 } else {
@@ -642,32 +642,57 @@ inline bool should_auto_reorder_woodbury_uk(
     return reord_bytes <= (avail - kHeadroomReserve) / 2ULL;
 }
 
-// Allocate evenly-balanced, 64-row-aligned, 4K-alias-free Q tiles covering [0, k)
+// Resolve max q_rows per Q tile: explicit override (> 0) clamps to [256, 65536]
+// rounded to 64 rows; auto (<= 0) uses 32768 on high-core high-RAM nodes
+// (8 * NC=4096) so k_lo fits in 1 tile, stepping down to 16384 or 8192.
+inline int resolve_mlma_q_rows(int requested_q_rows)
+{
+    if (requested_q_rows > 0) {
+        return std::clamp(((requested_q_rows + 63) / 64) * 64, 256, 65536);
+    }
+    const int max_t =
+    #ifdef _OPENMP
+        std::max(1, omp_get_max_threads());
+    #else
+        1;
+    #endif
+    const uint64_t avail = detect_available_memory_bytes();
+    if (max_t >= 64 && avail >= (64ULL << 30)) return 32768;
+    if (max_t >= 64 && avail >= (24ULL << 30)) return 16384;
+    return 8192;
+}
+
+// Allocate NC=4096-aligned, 64-row-aligned, 4K-alias-free Q tiles covering [0, k)
 // for the chosen FastMlmaMode. Returns k_hi (the split boundary between 2-slice and 1-slice rows).
 inline int populate_quantized_woodbury_tiles(
     QuantizedWoodburyUk& out,
     int k,
     int n,
     FastMlmaMode mode,
-    int max_q_rows = 8192)
+    int max_q_rows = 0)
 {
     int k_hi = k;
     if (mode == FastMlmaMode::Slice1) {
         k_hi = 0;
     } else if (mode == FastMlmaMode::Hybrid || mode == FastMlmaMode::Adaptive) {
-        k_hi = std::min(k, std::max(std::min(k, 100), k / 10));
+        const int raw_k_hi = std::min(k, std::max(std::min(k, 100), k / 10));
+        if (k >= 2048 && raw_k_hi >= 1792 && raw_k_hi < 2048) {
+            k_hi = 2048; // q_rows = 4096 (exact 1 * NC, zero NR=64 fringe)
+        } else if (raw_k_hi >= 64) {
+            k_hi = std::min(k, ((raw_k_hi + 31) / 32) * 32);
+        } else {
+            k_hi = raw_k_hi;
+        }
     }
 
-    const int raw_q = (max_q_rows <= 0) ? 8192 : max_q_rows;
-    const int capped_q_rows = std::clamp(((raw_q + 63) / 64) * 64, 256, 32768);
+    const int capped_q_rows = resolve_mlma_q_rows(max_q_rows);
 
     auto push_tiles = [&](int beg, int end, bool is_2slice) {
         const int total = end - beg;
         if (total <= 0) return;
         const int rc_max = is_2slice ? std::max(1, capped_q_rows / 2) : capped_q_rows;
-        const int num_t = (total + rc_max - 1) / rc_max;
-        const int rc_unit = is_2slice ? 32 : 64;
-        const int total_u = (total + rc_unit - 1) / rc_unit;
+        const int nc_rc  = is_2slice ? 2048 : 4096;
+        const int full_rc = (rc_max >= nc_rc) ? ((rc_max / nc_rc) * nc_rc) : rc_max;
         int r_cur = beg;
         auto append_tile = [&](int rc) {
             QuantizedWoodburyTile t;
@@ -679,7 +704,7 @@ inline int populate_quantized_woodbury_tiles(
             if (q_ld % 4096 == 0) q_ld += 64;
             t.q_ld = q_ld;
             t.q_bytes = static_cast<size_t>(t.q_ld) * static_cast<size_t>(n);
-            t.Q = make_aligned_uninitialized<int8_t, 64>(t.q_bytes);
+            t.Q = make_huge_aligned_uninitialized<int8_t>(t.q_bytes);
             if (t.q_bytes > 0 && !t.Q) {
                 LOGGER.e(0, "Failed to allocate quantized Woodbury Q tile.");
             }
@@ -690,7 +715,7 @@ inline int populate_quantized_woodbury_tiles(
                 t.has_lo_refine = true;
                 t.q_lo_ld = q_ld;
                 t.q_lo_bytes = t.q_bytes;
-                t.Q_lo_refine = make_aligned_uninitialized<int8_t, 64>(t.q_lo_bytes);
+                t.Q_lo_refine = make_huge_aligned_uninitialized<int8_t>(t.q_lo_bytes);
                 if (t.q_lo_bytes > 0 && !t.Q_lo_refine) {
                     LOGGER.e(0, "Failed to allocate quantized Woodbury Q_lo_refine tile.");
                 }
@@ -700,16 +725,10 @@ inline int populate_quantized_woodbury_tiles(
             out.tiles.push_back(std::move(t));
             r_cur += rc;
         };
-        for (int ti = 0; ti < num_t && r_cur < end; ++ti) {
-            const int u_this = (total_u / num_t) + (ti < (total_u % num_t) ? 1 : 0);
-            const int rem_rows = end - r_cur;
-            const int rc_want = (ti + 1 == num_t)
-                ? rem_rows
-                : std::min(rem_rows, std::max(rc_unit, u_this * rc_unit));
-            append_tile(std::clamp(rc_want, 1, rc_max));
-        }
         while (r_cur < end) {
-            append_tile(std::min(rc_max, end - r_cur));
+            const int rem = end - r_cur;
+            const int rc = (rem > rc_max) ? full_rc : rem;
+            append_tile(rc);
         }
     };
     if (k_hi > 0) push_tiles(0, k_hi, true);
@@ -723,7 +742,7 @@ inline QuantizedWoodburyUk build_quantized_woodbury_uk(
     bool unit_weights,
     double S_w2,
     FastMlmaMode mode,
-    int max_q_rows = 8192)
+    int max_q_rows = 0)
 {
     QuantizedWoodburyUk out;
     const int k = static_cast<int>(wb.Uk_f.rows());
@@ -1191,7 +1210,7 @@ public:
         double S_w2,
         const float* exact_max_abs_override = nullptr,
         const float* y_adj_for_uy = nullptr,
-        int max_q_rows = 8192)
+        int max_q_rows = 0)
         : k_(k),
           n_(n),
           unit_weights_(unit_weights),
@@ -1801,7 +1820,7 @@ inline QuantizedWoodburyUk build_quantized_woodbury_uk_from_nxk(
     bool unit_weights,
     double S_w2,
     FastMlmaMode mode,
-    int max_q_rows = 8192,
+    int max_q_rows = 0,
     bool release_src_pages = false)
 {
     QuantizedWoodburyUk out;
@@ -2216,9 +2235,9 @@ inline void woodbury_xvx_diag_block_fast_i8(
         eff_p_budget_bytes = static_cast<size_t>(std::max(16, p_budget_mb)) << 20;
     } else {
         const size_t one_pass_bytes = max_ldP_block * static_cast<size_t>(bs) * sizeof(int32_t);
-        if (one_pass_bytes > eff_p_budget_bytes && one_pass_bytes <= (2048ULL << 20)) {
+        if (one_pass_bytes > eff_p_budget_bytes && one_pass_bytes <= (8192ULL << 20)) {
             const uint64_t avail = detect_available_memory_bytes();
-            constexpr uint64_t kReserve = 4ULL << 30;
+            constexpr uint64_t kReserve = 8ULL << 30;
             if (avail > kReserve + 2ULL * static_cast<uint64_t>(one_pass_bytes)) {
                 eff_p_budget_bytes = one_pass_bytes;
             }
@@ -2246,7 +2265,7 @@ inline void woodbury_xvx_diag_block_fast_i8(
             const size_t budget_cols = eff_p_budget_bytes / (static_cast<size_t>(ldP) * sizeof(int32_t));
             const size_t aligned_cols = (budget_cols / 64ULL) * 64ULL;
             const int max_cols = std::clamp(
-                static_cast<int>(std::min<size_t>(aligned_cols, 32768ULL)), 256, 32768);
+                static_cast<int>(std::min<size_t>(aligned_cols, 65536ULL)), 256, 65536);
             kSnpTile = balanced_snp_tile_cols(bs, max_cols);
 #else
             kSnpTile = balanced_snp_tile_cols(bs, 1024);
@@ -2489,7 +2508,7 @@ inline void refine_adaptive_batch_fast_i8(
 
 #if GCTA_HAS_AOCL_S8_GEMM
     const int kSampleTile = std::min(n, 8388608);
-    constexpr int kMaxBatchCols = 8192;
+    constexpr int kMaxBatchCols = 16384;
 #else
     constexpr int kSampleTile = 8192;
     constexpr int kMaxBatchCols = 1024;

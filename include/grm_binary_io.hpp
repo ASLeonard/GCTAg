@@ -990,10 +990,12 @@ public:
         }
 
 #if defined(__linux__) && defined(O_DIRECT)
+        const char* const dio_env = std::getenv("GCTA_IO_DIRECT");
+        const bool allow_auto_direct = (dio_env == nullptr || std::strcmp(dio_env, "0") != 0);
         const bool want_direct =
             (read_cfg_.read_mode == ChunkedReadMode::Direct) ||
-            (read_cfg_.read_mode == ChunkedReadMode::Auto &&
-             (explicit_multi_read || byte_len_ >= (32ULL << 30)));
+            (read_cfg_.read_mode == ChunkedReadMode::Auto && allow_auto_direct &&
+             (explicit_multi_read || byte_len_ >= (64ULL << 20)));
         if (want_direct && byte_len_ > 0) {
             int dflags = O_RDONLY | O_DIRECT;
 #ifdef O_CLOEXEC

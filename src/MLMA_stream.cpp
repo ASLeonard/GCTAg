@@ -752,7 +752,7 @@ RemlState readRemlState(const string& filename, bool no_adj_covar,
                         const Eigen::MatrixXd& X_design,
                         const Eigen::VectorXf& w_sqrt,
                         size_t tun3_slot_bytes = (256ULL << 20),
-                        int max_q_rows = 8192)
+                        int max_q_rows = 0)
 {
     ScopedFd fd(::open(filename.c_str(), O_RDONLY));
     if (!fd) LOGGER.e(0, "Cannot open file [" + filename + "].");
@@ -897,11 +897,11 @@ RemlState readRemlState(const string& filename, bool no_adj_covar,
             S_w2 = w_sqrt.cast<double>().array().square().sum();
         }
 
-        const int raw_q = (max_q_rows <= 0) ? 8192 : max_q_rows;
-        const int effective_q_rows = std::clamp(((raw_q + 63) / 64) * 64, 256, 32768);
+        const int effective_q_rows = resolve_mlma_q_rows(max_q_rows);
 
         // Path A: zero-repack parallel pread directly into QuantizedWoodburyUk::tiles.
-        if (stream_fast_mode == FastMlmaMode::Slice2 && unit_weights && effective_q_rows == meta.q_rows_file) {
+        if (stream_fast_mode == FastMlmaMode::Slice2 && unit_weights &&
+            (max_q_rows <= 0 || effective_q_rows == meta.q_rows_file)) {
             QuantizedWoodburyUk q_uk;
             q_uk.k = k;
             q_uk.n = n;
@@ -922,7 +922,7 @@ RemlState readRemlState(const string& filename, bool no_adj_covar,
                 qt.q_ld    = te.h.q_ld;
                 qt.is_2slice = true;
                 qt.q_bytes = static_cast<size_t>(te.h.q_bytes);
-                qt.Q = make_aligned_uninitialized<int8_t, 64>(qt.q_bytes);
+                qt.Q = make_huge_aligned_uninitialized<int8_t>(qt.q_bytes);
                 if (qt.q_bytes > 0 && !qt.Q) {
                     LOGGER.e(0, "Failed to allocate TANG Q tile buffer.");
                 }
@@ -1330,7 +1330,13 @@ RemlState readRemlState(const string& filename, bool no_adj_covar,
         st.has_cached_Vi_y = true;
     }
 
-    const size_t kTun3SlotBytes = std::clamp<size_t>(tun3_slot_bytes, 1ULL << 20, 512ULL << 20);
+    const size_t raw_tun3_bytes = static_cast<size_t>(k) * static_cast<size_t>(n) * sizeof(uint16_t);
+    size_t eff_tun3_slot_bytes = tun3_slot_bytes;
+    if (tun3_slot_bytes == (256ULL << 20) && raw_tun3_bytes >= (4ULL << 30) &&
+        detect_available_memory_bytes() >= (32ULL << 30)) {
+        eff_tun3_slot_bytes = 512ULL << 20;
+    }
+    const size_t kTun3SlotBytes = std::clamp<size_t>(eff_tun3_slot_bytes, 1ULL << 20, 512ULL << 20);
     const size_t col_bytes = static_cast<size_t>(k) * sizeof(uint16_t);
     const std::vector<SampleChunk> plan = plan_sample_chunks(basis_meta.body_offset, n, col_bytes, kTun3SlotBytes);
     const int unpack_nt = std::max(1, omp_get_max_threads() - 1);
@@ -1394,6 +1400,7 @@ RemlState readRemlState(const string& filename, bool no_adj_covar,
             if (need_exact_vi_y_pass) thr_uy.assign(static_cast<size_t>(max_t) * k_pad_d, 0.0);
             try {
                 gcta_io::AsyncSeqReader p1_reader(tun3_fd, tun3_path, std::move(p1_chunks), max_b, false);
+                const int loop_unpack_nt = std::min(max_t, std::max(1, omp_get_max_threads() - p1_reader.active_read_threads()));
                 const char* data = nullptr;
                 size_t len = 0;
                 size_t ci = 0;
@@ -1404,7 +1411,7 @@ RemlState readRemlState(const string& filename, bool no_adj_covar,
                     const float* rs = basis_meta.uk_row_scale.data();
                     const float* wp = w_sqrt.data();
                     const float* yp = y_adj_f.data();
-                    #pragma omp parallel num_threads(max_t)
+                    #pragma omp parallel num_threads(loop_unpack_nt)
                     {
                         const int tid = omp_get_thread_num();
                         float* lmax = thr_max.empty() ? nullptr : (thr_max.data() + static_cast<size_t>(tid) * k_pad_f);
@@ -1483,13 +1490,14 @@ RemlState readRemlState(const string& filename, bool no_adj_covar,
         std::vector<float> row_eps_sq(static_cast<size_t>(k), 0.0f);
         try {
             gcta_io::AsyncSeqReader reader(tun3_fd, tun3_path, std::move(io_chunks), max_b, false);
+            const int loop_unpack_nt = std::max(1, omp_get_max_threads() - reader.active_read_threads());
             const char* data = nullptr;
             size_t len = 0;
             size_t ci = 0;
             while (reader.next_slot(data, len)) {
                 builder.process_sample_slab(plan[ci].s_beg, plan[ci].s_end,
                                             reinterpret_cast<const uint16_t*>(data),
-                                            unpack_nt);
+                                            loop_unpack_nt);
                 reader.release_slot();
                 ++ci;
             }
@@ -1533,6 +1541,7 @@ RemlState readRemlState(const string& filename, bool no_adj_covar,
     }
     try {
         gcta_io::AsyncSeqReader reader(tun3_fd, tun3_path, std::move(io_chunks), max_b, false);
+        const int loop_unpack_nt = std::max(1, omp_get_max_threads() - reader.active_read_threads());
         const char* data = nullptr;
         size_t len = 0;
         size_t ci = 0;
@@ -1543,7 +1552,7 @@ RemlState readRemlState(const string& filename, bool no_adj_covar,
                 reinterpret_cast<const uint16_t*>(data), k, cols,
                 basis_meta.uk_row_scale, fp16_rows,
                 Uk.data() + static_cast<size_t>(s_beg) * static_cast<size_t>(k),
-                unpack_nt);
+                loop_unpack_nt);
             reader.release_slot();
             ++ci;
         }
@@ -1594,10 +1603,10 @@ Eigen::VectorXf compute_vi_y_streaming_tun3(const StreamingReuseHandle& h,
 
     AlignedRawBuffer<float, 64> slab_f32(static_cast<size_t>(k) * static_cast<size_t>(max_cols));
     Eigen::VectorXf proj_y = Eigen::VectorXf::Zero(n);
-    const int unpack_nt = std::max(1, omp_get_max_threads() - 1);
 
     try {
         gcta_io::AsyncSeqReader reader(fd.get(), h.tun3_path, std::move(io_chunks), max_b, false);
+        const int loop_unpack_nt = std::max(1, omp_get_max_threads() - reader.active_read_threads());
         const char* data = nullptr;
         size_t len = 0;
         size_t ci = 0;
@@ -1606,7 +1615,7 @@ Eigen::VectorXf compute_vi_y_streaming_tun3(const StreamingReuseHandle& h,
             const int cols  = plan[ci].s_end - s_beg;
             dequant_tun3_slab_to_f32(
                 reinterpret_cast<const uint16_t*>(data), k, cols,
-                h.meta.uk_row_scale, h.fp16_rows, slab_f32.data(), unpack_nt);
+                h.meta.uk_row_scale, h.fp16_rows, slab_f32.data(), loop_unpack_nt);
             reader.release_slot();
             cblas_sgemv(CblasColMajor, CblasTrans,
                         static_cast<gcta_blas_int>(k), static_cast<gcta_blas_int>(cols),
@@ -2654,12 +2663,12 @@ StreamingReuseHandle preload_woodbury_subspace_streaming(const string& filename,
 
     AlignedRawBuffer<float, 64> slab_f32(static_cast<size_t>(k) * static_cast<size_t>(max_cols));
     Eigen::MatrixXf UkTXY_f = Eigen::MatrixXf::Zero(k, c + 1);
-    const int unpack_nt = std::max(1, omp_get_max_threads() - 1);
 
     try {
         // Pass 1: UkTXY_f = sum_slab slab_f32 * XY_f[s_beg:s_end]
         {
             gcta_io::AsyncSeqReader reader(tun3_fd, out.tun3_path, io_chunks, max_b, false);
+            const int loop_unpack_nt = std::max(1, omp_get_max_threads() - reader.active_read_threads());
             const char* data = nullptr;
             size_t len = 0;
             size_t ci = 0;
@@ -2668,7 +2677,7 @@ StreamingReuseHandle preload_woodbury_subspace_streaming(const string& filename,
                 const int cols  = plan[ci].s_end - s_beg;
                 dequant_tun3_slab_to_f32(
                     reinterpret_cast<const uint16_t*>(data), k, cols,
-                    out.meta.uk_row_scale, out.fp16_rows, slab_f32.data(), unpack_nt);
+                    out.meta.uk_row_scale, out.fp16_rows, slab_f32.data(), loop_unpack_nt);
                 reader.release_slot();
                 cblas_sgemm(CblasColMajor, CblasNoTrans, CblasNoTrans,
                             static_cast<gcta_blas_int>(k), static_cast<gcta_blas_int>(c + 1),
@@ -2689,6 +2698,7 @@ StreamingReuseHandle preload_woodbury_subspace_streaming(const string& filename,
         Eigen::MatrixXf proj_f(n, c + 1);
         {
             gcta_io::AsyncSeqReader reader(tun3_fd, out.tun3_path, io_chunks, max_b, false);
+            const int loop_unpack_nt = std::max(1, omp_get_max_threads() - reader.active_read_threads());
             const char* data = nullptr;
             size_t len = 0;
             size_t ci = 0;
@@ -2697,7 +2707,7 @@ StreamingReuseHandle preload_woodbury_subspace_streaming(const string& filename,
                 const int cols  = plan[ci].s_end - s_beg;
                 dequant_tun3_slab_to_f32(
                     reinterpret_cast<const uint16_t*>(data), k, cols,
-                    out.meta.uk_row_scale, out.fp16_rows, slab_f32.data(), unpack_nt);
+                    out.meta.uk_row_scale, out.fp16_rows, slab_f32.data(), loop_unpack_nt);
                 reader.release_slot();
                 cblas_sgemm(CblasColMajor, CblasTrans, CblasNoTrans,
                             static_cast<gcta_blas_int>(cols), static_cast<gcta_blas_int>(c + 1),

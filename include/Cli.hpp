@@ -269,7 +269,7 @@ struct MlmaOptions {
     // Hidden developer tuning flags
     bool mlma_profile = false;
     int mlma_p_budget_mb = 0; // 0 = auto (576 MiB baseline, 1-pass headroom-aware)
-    int mlma_q_rows = 8192;
+    int mlma_q_rows = 0;      // 0 = auto (scales 8k..32k with thread count & RAM)
     int mlma_snp_tile = 0;
     MlmaReorderQ mlma_reorder_q = MlmaReorderQ::Auto;
     int mlma_block_size = 0;

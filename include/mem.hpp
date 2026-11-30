@@ -19,11 +19,18 @@
 
 #include <bit>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <new>
 #include <type_traits>
 #include <utility>
+#ifdef __linux__
+#include <sys/mman.h>
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+#endif
 
 // ---------------------------------------------------------------------------
 // AlignedAllocator<T, Align>
@@ -115,6 +122,140 @@ template <typename T, std::size_t Align = 64>
     if (count > std::numeric_limits<std::size_t>::max() / sizeof(T)) return nullptr;
     void* p = ::operator new(count * sizeof(T), std::align_val_t{Align}, std::nothrow);
     return AlignedUniquePtr<T, Align>{static_cast<T*>(p)};
+}
+
+// ---------------------------------------------------------------------------
+// HugeAlignedBuffer<T> / make_huge_aligned_uninitialized<T>
+//
+// Move-only RAII uninitialized buffer backed by direct 2 MiB-aligned
+// anonymous mmap + MADV_HUGEPAGE on Linux for allocations >= 16 MiB (decoupled
+// from jemalloc thp:never so multi-GB arrays get 2 MiB TLB pages and cleanly
+// munmap on release), falling back to 64B-aligned ::operator new for smaller
+// allocations or non-Linux hosts.
+// ---------------------------------------------------------------------------
+template <typename T>
+class HugeAlignedBuffer {
+    static_assert(std::is_trivially_default_constructible_v<T> &&
+                  std::is_trivially_destructible_v<T>,
+                  "HugeAlignedBuffer requires trivial T");
+public:
+    static constexpr std::size_t kHugeAlignThreshold = 16ULL << 20;
+    static constexpr std::size_t kHugeAlign          = 2ULL << 20;
+    static constexpr std::size_t kMinAlign           = 64ULL;
+
+    HugeAlignedBuffer() noexcept = default;
+    ~HugeAlignedBuffer() { reset(); }
+
+    HugeAlignedBuffer(const HugeAlignedBuffer&) = delete;
+    HugeAlignedBuffer& operator=(const HugeAlignedBuffer&) = delete;
+
+    HugeAlignedBuffer(HugeAlignedBuffer&& other) noexcept
+        : ptr_(std::exchange(other.ptr_, nullptr)),
+          size_(std::exchange(other.size_, 0)),
+          mmap_bytes_(std::exchange(other.mmap_bytes_, 0)),
+          is_mmap_(std::exchange(other.is_mmap_, false)) {}
+
+    HugeAlignedBuffer& operator=(HugeAlignedBuffer&& other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = std::exchange(other.ptr_, nullptr);
+            size_ = std::exchange(other.size_, 0);
+            mmap_bytes_ = std::exchange(other.mmap_bytes_, 0);
+            is_mmap_ = std::exchange(other.is_mmap_, false);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] T* get() const noexcept { return ptr_; }
+    [[nodiscard]] T* data() const noexcept { return ptr_; }
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+    explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+    T& operator[](std::size_t i) noexcept { return ptr_[i]; }
+    const T& operator[](std::size_t i) const noexcept { return ptr_[i]; }
+
+    void reset() noexcept {
+        if (ptr_) {
+#ifdef __linux__
+            if (is_mmap_) {
+                (void)::munmap(static_cast<void*>(ptr_), mmap_bytes_);
+            } else {
+#if defined(__cpp_sized_deallocation)
+                ::operator delete(ptr_, size_ * sizeof(T), std::align_val_t{kMinAlign});
+#else
+                ::operator delete(ptr_, std::align_val_t{kMinAlign});
+#endif
+            }
+#else
+#if defined(__cpp_sized_deallocation)
+            ::operator delete(ptr_, size_ * sizeof(T), std::align_val_t{kMinAlign});
+#else
+            ::operator delete(ptr_, std::align_val_t{kMinAlign});
+#endif
+#endif
+            ptr_ = nullptr;
+        }
+        size_ = 0;
+        mmap_bytes_ = 0;
+        is_mmap_ = false;
+    }
+
+    template <typename U>
+    friend HugeAlignedBuffer<U> make_huge_aligned_uninitialized(std::size_t count) noexcept;
+
+private:
+    T* ptr_ = nullptr;
+    std::size_t size_ = 0;
+    std::size_t mmap_bytes_ = 0;
+    bool is_mmap_ = false;
+};
+
+template <typename T>
+[[nodiscard]] inline HugeAlignedBuffer<T> make_huge_aligned_uninitialized(std::size_t count) noexcept {
+    static_assert(std::is_trivially_default_constructible_v<T> &&
+                  std::is_trivially_destructible_v<T>,
+                  "make_huge_aligned_uninitialized requires trivial T");
+    HugeAlignedBuffer<T> out;
+    if (count == 0) return out;
+    if (count > std::numeric_limits<std::size_t>::max() / sizeof(T)) return out;
+
+    const std::size_t bytes = count * sizeof(T);
+    void* p = nullptr;
+    std::size_t mapped_bytes = 0;
+    bool mapped = false;
+#ifdef __linux__
+    if (bytes >= HugeAlignedBuffer<T>::kHugeAlignThreshold &&
+        bytes <= std::numeric_limits<std::size_t>::max() - 4095ULL - HugeAlignedBuffer<T>::kHugeAlign) {
+        const std::size_t aligned_bytes = (bytes + 4095ULL) & ~4095ULL;
+        void* const raw = ::mmap(
+            nullptr, aligned_bytes + HugeAlignedBuffer<T>::kHugeAlign, PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw != MAP_FAILED) {
+            const std::uintptr_t raw_addr = reinterpret_cast<std::uintptr_t>(raw);
+            const std::uintptr_t aligned_addr =
+                (raw_addr + (HugeAlignedBuffer<T>::kHugeAlign - 1ULL)) & ~(HugeAlignedBuffer<T>::kHugeAlign - 1ULL);
+            const std::size_t lead = static_cast<std::size_t>(aligned_addr - raw_addr);
+            const std::size_t tail = HugeAlignedBuffer<T>::kHugeAlign - lead;
+            if (lead > 0) (void)::munmap(raw, lead);
+            if (tail > 0) (void)::munmap(reinterpret_cast<void*>(aligned_addr + aligned_bytes), tail);
+            p = reinterpret_cast<void*>(aligned_addr);
+            mapped_bytes = aligned_bytes;
+            mapped = true;
+#ifdef MADV_HUGEPAGE
+            (void)::madvise(p, aligned_bytes, MADV_HUGEPAGE);
+#endif
+        }
+    }
+#endif
+    if (!p) {
+        p = ::operator new(bytes, std::align_val_t{HugeAlignedBuffer<T>::kMinAlign}, std::nothrow);
+    }
+    if (!p) return out;
+    out.ptr_ = static_cast<T*>(p);
+    out.size_ = count;
+    out.mmap_bytes_ = mapped_bytes;
+    out.is_mmap_ = mapped;
+    return out;
 }
 
 // ---------------------------------------------------------------------------

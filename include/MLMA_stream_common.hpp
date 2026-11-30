@@ -131,12 +131,12 @@ inline int resolve_mlma_block_size(int n, double budget_gb, bool use_int8_geno =
             #else
                 1;
             #endif
-            const int raw_target = std::clamp(((max_t * 128 + 2047) / 2048) * 2048, 8192, 32768);
+            const int raw_target = std::clamp(((max_t * 256 + 4095) / 4096) * 4096, 8192, 49152);
             const uint64_t avail = detect_available_memory_bytes();
             int target_cols = std::min(raw_target, 10240);
             if (avail > 0) {
                 const uint64_t auto_budget = (avail > (8ULL << 30))
-                    ? ((avail - (8ULL << 30)) / 4ULL)
+                    ? ((avail - (8ULL << 30)) / 3ULL)
                     : (avail / 3ULL);
                 const double cap_d = static_cast<double>(auto_budget) / std::max(1.0, per_snp_bytes);
                 const int mem_cap = static_cast<int>(std::min(cap_d, static_cast<double>(max_block)));
@@ -664,7 +664,7 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
     int ldG = (n + 63) / 64 * 64;
     if (ldG % 4096 == 0) ldG += 64;
     const size_t g_block_bytes = static_cast<size_t>(ldG) * static_cast<size_t>(BLOCK);
-    auto G_block_i8 = make_aligned_uninitialized<int8_t, 64>(g_block_bytes);
+    auto G_block_i8 = make_huge_aligned_uninitialized<int8_t>(g_block_bytes);
     if (g_block_bytes > 0 && !G_block_i8) {
         LOGGER.e(0, "Failed to allocate int8 genotype streaming block.");
     }
@@ -745,11 +745,11 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
     const uint64_t avail_ref = detect_available_memory_bytes();
     if (avail_ref > (16ULL << 30)) {
         refine_g_cap_bytes = std::clamp<uint64_t>(
-            (avail_ref - (8ULL << 30)) / 16ULL, 2ULL << 30, 8ULL << 30);
+            (avail_ref - (8ULL << 30)) / 10ULL, 2ULL << 30, 16ULL << 30);
     }
     const int max_cands_by_mem = static_cast<int>(
         std::max<size_t>(256, static_cast<size_t>(refine_g_cap_bytes) / std::max<size_t>(1, static_cast<size_t>(ldG))));
-    const int refine_batch_target = std::clamp(std::max(2048, 32 * max_threads), 256, std::min(8192, max_cands_by_mem));
+    const int refine_batch_target = std::clamp(std::max(2048, 64 * max_threads), 256, std::min(16384, max_cands_by_mem));
 
     std::vector<PendingMlmaBlock> pending_blocks;
     int cand_count = 0;

@@ -1143,8 +1143,8 @@ int parse_cli(int argc, char** argv, ParsedCli& out) {
         ->check(CLI::NonNegativeNumber)
         ->group("");
     mlma_cmd->add_option("--mlma-q-rows", mlma_opts.mlma_q_rows,
-                         "Dev: Max sample rows per quantized Q tile for 2slice/1slice/hybrid")
-        ->check(CLI::Range(16, 1048576))
+                         "Dev: Max sample rows per quantized Q tile for 2slice/1slice/hybrid (0 = auto)")
+        ->check(CLI::Range(0, 1048576))
         ->group("");
     mlma_cmd->add_option("--mlma-snp-tile", mlma_opts.mlma_snp_tile,
                          "Dev: Override SNP sub-tile width in fast_i8 (0 = auto from P budget)")

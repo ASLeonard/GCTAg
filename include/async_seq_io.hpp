@@ -13,7 +13,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <exception>
 #include <mutex>
 #include <stdexcept>
@@ -423,8 +427,9 @@ private:
 class AsyncSeqReader {
 public:
     AsyncSeqReader(int fd, std::string path, off_t start_off, uint64_t total_bytes,
-                   size_t slot_bytes, bool take_ownership = false)
-        : fd_(fd), path_(std::move(path)), owns_fd_(take_ownership)
+                   size_t slot_bytes, bool take_ownership = false, int read_threads = 0)
+        : fd_(fd), path_(std::move(path)), owns_fd_(take_ownership),
+          requested_read_threads_(read_threads)
     {
         if (fd_ < 0) {
             throw std::runtime_error("AsyncSeqReader: invalid file descriptor for [" + path_ + "].");
@@ -440,8 +445,9 @@ public:
     }
 
     AsyncSeqReader(int fd, std::string path, std::vector<std::pair<off_t, size_t>> chunks,
-                   size_t max_slot_bytes = 0, bool take_ownership = false)
-        : fd_(fd), path_(std::move(path)), owns_fd_(take_ownership), chunks_(std::move(chunks))
+                   size_t max_slot_bytes = 0, bool take_ownership = false, int read_threads = 0)
+        : fd_(fd), path_(std::move(path)), owns_fd_(take_ownership),
+          requested_read_threads_(read_threads), chunks_(std::move(chunks))
     {
         if (fd_ < 0) {
             throw std::runtime_error("AsyncSeqReader: invalid file descriptor for [" + path_ + "].");
@@ -485,7 +491,7 @@ public:
         ring_head_ = (ring_head_ + 1) & 1;
         --ring_count_;
         held_slot_ = slot;
-        data = slots_[static_cast<size_t>(slot)].data();
+        data = slots_[static_cast<size_t>(slot)].data() + slot_data_off_[static_cast<size_t>(slot)];
         len = slot_len_[static_cast<size_t>(slot)];
         return true;
     }
@@ -511,18 +517,24 @@ public:
             reader_.join();
         }
         held_slot_ = -1;
+        if (direct_fd_ >= 0) {
+            ::close(direct_fd_);
+            direct_fd_ = -1;
+        }
         if (owns_fd_ && fd_ >= 0) {
             ::close(fd_);
         }
         fd_ = -1;
         slots_[0].reset();
         slots_[1].reset();
+        slot_data_off_ = {0, 0};
         chunks_.clear();
         chunks_.shrink_to_fit();
     }
 
     int fd() const noexcept { return fd_; }
     const std::string& path() const noexcept { return path_; }
+    int active_read_threads() const noexcept { return (direct_fd_ >= 0) ? direct_threads_ : 1; }
 
 private:
     void init_slots_and_start(size_t max_slot_bytes) {
@@ -530,12 +542,43 @@ private:
             eof_ = true;
             return;
         }
-        const size_t cap = std::max<size_t>(1, max_slot_bytes);
+        const size_t cap = std::max<size_t>(1, max_slot_bytes) + 8192ULL;
         try {
+#if defined(__linux__) && defined(O_DIRECT)
+            uint64_t total_read_bytes = 0;
+            for (const auto& c : chunks_) {
+                total_read_bytes += static_cast<uint64_t>(c.second);
+            }
+            const char* const dio_env = std::getenv("GCTA_IO_DIRECT");
+            const bool allow_direct = (dio_env == nullptr || std::strcmp(dio_env, "0") != 0);
+            if (allow_direct && total_read_bytes >= (64ULL << 20) && !path_.empty()) {
+                int hw_threads = 1;
+#ifdef _OPENMP
+                hw_threads = std::max(1, omp_get_max_threads());
+#else
+                hw_threads = static_cast<int>(std::max<unsigned>(1u, std::thread::hardware_concurrency()));
+#endif
+                direct_threads_ = (requested_read_threads_ > 0)
+                    ? std::clamp(requested_read_threads_, 1, 16)
+                    : std::clamp(hw_threads / 12, 1, 8);
+                int dflags = O_RDONLY | O_DIRECT;
+#ifdef O_CLOEXEC
+                dflags |= O_CLOEXEC;
+#endif
+                const int dfd = ::open(path_.c_str(), dflags);
+                if (dfd >= 0) {
+                    direct_fd_ = dfd;
+                }
+            }
+#endif
             slots_[0].resize(cap);
             slots_[1].resize(cap);
             reader_ = std::jthread([this](std::stop_token st) { reader_loop(st); });
         } catch (...) {
+            if (direct_fd_ >= 0) {
+                ::close(direct_fd_);
+                direct_fd_ = -1;
+            }
             if (owns_fd_ && fd_ >= 0) {
                 ::close(fd_);
             }
@@ -556,14 +599,141 @@ private:
                     slot_busy_[static_cast<size_t>(slot)] = true;
                 }
                 const auto [off, nbytes] = chunks_[idx];
-                if (nbytes > slots_[static_cast<size_t>(slot)].size()) {
-                    slots_[static_cast<size_t>(slot)].resize(nbytes);
+                size_t data_off = 0;
+                bool read_done = false;
+#if defined(__linux__) && defined(O_DIRECT)
+                if (direct_fd_ >= 0 && nbytes > 0) {
+                    constexpr size_t kDioAlign       = 4096ULL;
+                    constexpr size_t kMinDirectBytes = 32ULL << 20;
+                    constexpr size_t kStripeBytes    = 4ULL << 20;
+                    constexpr size_t kMaxDirectChunk = 64ULL << 20;
+
+                    const uint64_t file_off = static_cast<uint64_t>(off);
+                    const uint64_t R_beg = file_off & ~static_cast<uint64_t>(kDioAlign - 1ULL);
+                    const size_t lead_skip = static_cast<size_t>(file_off - R_beg);
+                    const uint64_t F_end = file_off + static_cast<uint64_t>(nbytes);
+                    const uint64_t R_end_aligned =
+                        (F_end + static_cast<uint64_t>(kDioAlign - 1ULL)) & ~static_cast<uint64_t>(kDioAlign - 1ULL);
+                    const size_t read_len = static_cast<size_t>(R_end_aligned - R_beg);
+                    if (slots_[static_cast<size_t>(slot)].size() < read_len) {
+                        slots_[static_cast<size_t>(slot)].resize(read_len);
+                    }
+                    char* const buf = slots_[static_cast<size_t>(slot)].data();
+
+                    uint64_t mid_beg = R_beg;
+                    bool ok_direct = true;
+                    if (!direct_probed_) {
+                        ssize_t probe_r = -1;
+                        do {
+                            probe_r = ::pread(direct_fd_, buf, kDioAlign, static_cast<off_t>(R_beg));
+                        } while (probe_r < 0 && errno == EINTR);
+                        if (probe_r < 0) {
+                            if (errno == EINVAL || errno == EOPNOTSUPP || errno == EPERM) {
+                                ::close(direct_fd_);
+                                direct_fd_ = -1;
+                                ok_direct = false;
+                            } else {
+                                throw std::runtime_error("pread(O_DIRECT) probe failed on [" + path_ + "]: " + std::string(std::strerror(errno)));
+                            }
+                        } else if (probe_r == 0) {
+                            throw std::runtime_error("unexpected EOF reading [" + path_ + "].");
+                        } else {
+                            mid_beg = R_beg + static_cast<uint64_t>(probe_r);
+                            if (static_cast<size_t>(probe_r) != kDioAlign && mid_beg < F_end) {
+                                ::close(direct_fd_);
+                                direct_fd_ = -1;
+                                ok_direct = false;
+                            } else {
+                                direct_probed_ = true;
+                            }
+                        }
+                    }
+
+                    if (ok_direct) {
+                        const uint64_t mid_bytes = (R_end_aligned > mid_beg) ? (R_end_aligned - mid_beg) : 0ULL;
+                        if (mid_bytes > 0 && mid_beg < F_end) {
+                            const int W = (mid_bytes >= kMinDirectBytes) ? std::clamp(direct_threads_, 1, 16) : 1;
+                            const uint64_t step = (mid_bytes >= static_cast<uint64_t>(W) * kStripeBytes)
+                                ? static_cast<uint64_t>(kStripeBytes)
+                                : static_cast<uint64_t>(kDioAlign);
+
+                            auto split_off = [&](int k) -> uint64_t {
+                                if (k <= 0) return mid_beg;
+                                if (k >= W) return R_end_aligned;
+                                const uint64_t raw = mid_beg + (mid_bytes * static_cast<uint64_t>(k)) / static_cast<uint64_t>(W);
+                                const uint64_t aligned = (raw / step) * step;
+                                return std::clamp(aligned, mid_beg, R_end_aligned);
+                            };
+
+                            auto read_slice = [&](uint64_t s_beg, uint64_t s_end) {
+                                const uint64_t need_end = std::min(s_end, F_end);
+                                uint64_t cur = s_beg;
+                                while (cur < need_end) {
+                                    const size_t chunk = static_cast<size_t>(std::min<uint64_t>(kMaxDirectChunk, s_end - cur));
+                                    char* const dst = buf + static_cast<size_t>(cur - R_beg);
+                                    const ssize_t r = ::pread(direct_fd_, dst, chunk, static_cast<off_t>(cur));
+                                    if (r < 0) {
+                                        if (errno == EINTR) continue;
+                                        throw std::runtime_error("pread(O_DIRECT) failed on [" + path_ + "]: " + std::string(std::strerror(errno)));
+                                    }
+                                    if (r == 0) {
+                                        throw std::runtime_error("unexpected EOF in pread(O_DIRECT) on [" + path_ + "].");
+                                    }
+                                    if ((static_cast<uint64_t>(r) & static_cast<uint64_t>(kDioAlign - 1ULL)) != 0 &&
+                                        cur + static_cast<uint64_t>(r) < need_end) {
+                                        throw std::runtime_error("unaligned short pread(O_DIRECT) on [" + path_ + "].");
+                                    }
+                                    cur += static_cast<uint64_t>(r);
+                                }
+                            };
+
+                            if (W == 1) {
+                                read_slice(mid_beg, R_end_aligned);
+                            } else {
+                                std::vector<std::exception_ptr> errs(static_cast<size_t>(W));
+                                {
+                                    std::vector<std::jthread> workers;
+                                    workers.reserve(static_cast<size_t>(W - 1));
+                                    for (int k = 1; k < W; ++k) {
+                                        const uint64_t sb = split_off(k);
+                                        const uint64_t se = split_off(k + 1);
+                                        workers.emplace_back([&, sb, se, k]() {
+                                            try {
+                                                if (sb < se) read_slice(sb, se);
+                                            } catch (...) {
+                                                errs[static_cast<size_t>(k)] = std::current_exception();
+                                            }
+                                        });
+                                    }
+                                    try {
+                                        const uint64_t sb0 = split_off(0);
+                                        const uint64_t se0 = split_off(1);
+                                        if (sb0 < se0) read_slice(sb0, se0);
+                                    } catch (...) {
+                                        errs[0] = std::current_exception();
+                                    }
+                                }
+                                for (const std::exception_ptr& e : errs) {
+                                    if (e) std::rethrow_exception(e);
+                                }
+                            }
+                        }
+                        data_off = lead_skip;
+                        read_done = true;
+                    }
                 }
-                if (nbytes > 0) {
-                    read_exact_at_throwing(fd_, slots_[static_cast<size_t>(slot)].data(), nbytes, off, path_);
+#endif
+                if (!read_done) {
+                    if (nbytes > slots_[static_cast<size_t>(slot)].size()) {
+                        slots_[static_cast<size_t>(slot)].resize(nbytes);
+                    }
+                    if (nbytes > 0) {
+                        read_exact_at_throwing(fd_, slots_[static_cast<size_t>(slot)].data(), nbytes, off, path_);
+                    }
                 }
                 {
                     std::lock_guard<std::mutex> lock(mu_);
+                    slot_data_off_[static_cast<size_t>(slot)] = data_off;
                     slot_len_[static_cast<size_t>(slot)] = nbytes;
                     ring_[static_cast<size_t>(ring_tail_)] = slot;
                     ring_tail_ = (ring_tail_ + 1) & 1;
@@ -587,12 +757,17 @@ private:
     }
 
     int fd_ = -1;
+    int direct_fd_ = -1;
     std::string path_;
     bool owns_fd_ = false;
+    int requested_read_threads_ = 0;
+    int direct_threads_ = 1;
+    bool direct_probed_ = false;
     std::vector<std::pair<off_t, size_t>> chunks_;
 
-    std::array<AlignedRawBuffer<char, 64>, 2> slots_;
+    std::array<AlignedRawBuffer<char, 4096>, 2> slots_;
     std::array<bool, 2> slot_busy_{false, false};
+    std::array<size_t, 2> slot_data_off_{0, 0};
     std::array<size_t, 2> slot_len_{0, 0};
     std::array<int, 2> ring_{0, 0};
     int ring_head_ = 0;

@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <bit>
 #include <charconv>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -27,6 +28,9 @@
 #include <vector>
 #ifdef _OPENMP
   #include <omp.h>
+#endif
+#if defined(__linux__)
+  #include <sched.h>
 #endif
 #if defined(__linux__) || defined(__APPLE__)
   #include <sys/mman.h>
@@ -53,8 +57,8 @@ struct WoodburyMLMACache {
 enum class MlmaReorderPolicy { Auto = 0, Off = 1, On = 2 };
 
 struct MlmaTuningOptions {
-    int p_budget_mb = 0;         // 0 = auto (576 MiB baseline + headroom-aware 1-pass)
-    int q_rows = 0;              // 0 = auto (8192, L3-resident per CCD)
+    int p_budget_mb = 0;         // 0 = auto (~3/8 of available aggregate L3 cache; see resolve_mlma_p_budget_bytes)
+    int q_rows = 0;              // 0 = auto (9216; see resolve_mlma_q_rows)
     int snp_tile = 0;            // 0 = auto from p_budget_mb
     MlmaReorderPolicy reorder_q = MlmaReorderPolicy::Auto;
     int block_size = 0;          // 0 = auto from --stream-budget / resolve_mlma_block_size
@@ -513,7 +517,218 @@ inline bool read_env_uint64(const char* name, uint64_t& val) noexcept
     return parse_uint64_trimmed(raw, val);
 }
 
+inline bool read_first_line_trimmed(const std::string& path, std::string& out)
+{
+    std::ifstream in(path);
+    if (!in || !std::getline(in, out)) return false;
+    while (!out.empty() && (out.back() == ' ' || out.back() == '\t' || out.back() == '\r' || out.back() == '\n')) {
+        out.pop_back();
+    }
+    size_t lead = 0;
+    while (lead < out.size() && (out[lead] == ' ' || out[lead] == '\t')) ++lead;
+    if (lead > 0) out.erase(0, lead);
+    return !out.empty();
+}
+
+// Parse Linux sysfs cache size strings such as "32768K", "96M", or raw bytes.
+inline bool parse_cache_size_bytes(std::string_view sv, uint64_t& bytes_out) noexcept
+{
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+        sv.remove_suffix(1);
+    }
+    if (sv.empty()) return false;
+
+    uint64_t shift = 0;
+    const char unit = sv.back();
+    if (unit == 'K' || unit == 'k') {
+        shift = 10;
+        sv.remove_suffix(1);
+    } else if (unit == 'M' || unit == 'm') {
+        shift = 20;
+        sv.remove_suffix(1);
+    } else if (unit == 'G' || unit == 'g') {
+        shift = 30;
+        sv.remove_suffix(1);
+    }
+    uint64_t val = 0;
+    if (!parse_uint64_trimmed(sv, val) || val == 0) return false;
+    if (shift > 0 && val > (std::numeric_limits<uint64_t>::max() >> shift)) return false;
+    bytes_out = val << shift;
+    return true;
+}
+
+// Iterate CPU indices described by a Linux cpu-list string (e.g. "0-7,192-199").
+template <typename Fn>
+inline bool for_each_cpu_in_list(std::string_view sv, Fn&& fn) noexcept
+{
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+        sv.remove_suffix(1);
+    }
+    if (sv.empty()) return false;
+
+    bool any = false;
+    while (!sv.empty()) {
+        const size_t comma = sv.find(',');
+        const std::string_view tok = (comma == std::string_view::npos) ? sv : sv.substr(0, comma);
+        sv = (comma == std::string_view::npos) ? std::string_view{} : sv.substr(comma + 1);
+        if (tok.empty()) return false;
+
+        const size_t dash = tok.find('-');
+        if (dash == std::string_view::npos) {
+            uint64_t c = 0;
+            if (!parse_uint64_trimmed(tok, c) || c > 65535ULL) return false;
+            fn(static_cast<int>(c));
+            any = true;
+        } else {
+            uint64_t lo = 0;
+            uint64_t hi = 0;
+            if (!parse_uint64_trimmed(tok.substr(0, dash), lo) ||
+                !parse_uint64_trimmed(tok.substr(dash + 1), hi) ||
+                lo > hi || hi > 65535ULL) {
+                return false;
+            }
+            for (uint64_t c = lo; c <= hi; ++c) {
+                fn(static_cast<int>(c));
+            }
+            any = true;
+        }
+    }
+    return any;
+}
+
+struct AffinityL3Topology {
+    uint64_t total_l3_bytes = 0; // Sum of distinct L3 cache instances reachable from allowed CPUs
+    int      phys_cores     = 0; // Distinct physical cores in allowed CPU affinity mask
+};
+
+inline AffinityL3Topology query_affinity_l3_topology()
+{
+    AffinityL3Topology topo{};
+#if defined(__linux__) && defined(CPU_ALLOC)
+    std::vector<int> allowed_cpus;
+    for (int max_cpus = 1024; max_cpus <= 65536; max_cpus *= 2) {
+        cpu_set_t* const set = CPU_ALLOC(max_cpus);
+        if (!set) break;
+        const size_t set_size = CPU_ALLOC_SIZE(max_cpus);
+        CPU_ZERO_S(set_size, set);
+        if (::sched_getaffinity(0, set_size, set) == 0) {
+            for (int c = 0; c < max_cpus; ++c) {
+                if (CPU_ISSET_S(c, set_size, set)) allowed_cpus.push_back(c);
+            }
+            CPU_FREE(set);
+            break;
+        }
+        const int err = errno;
+        CPU_FREE(set);
+        if (err != EINVAL) break;
+    }
+    if (allowed_cpus.empty()) return topo;
+
+    const int max_cpu = allowed_cpus.back();
+    std::vector<bool> visited_l3(static_cast<size_t>(max_cpu + 1), false);
+    std::vector<bool> visited_core(static_cast<size_t>(max_cpu + 1), false);
+
+    // Preferred order puts index3 first (standard L3 index on x86-64 Zen/Xeon).
+    constexpr int kCacheOrder[] = {3, 2, 4, 1, 0};
+    for (const int cpu : allowed_cpus) {
+        const std::string cpu_dir = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+
+        if (!visited_l3[static_cast<size_t>(cpu)]) {
+            for (const int idx : kCacheOrder) {
+                const std::string cdir = cpu_dir + "/cache/index" + std::to_string(idx);
+                uint64_t level = 0;
+                if (!read_uint64_file(cdir + "/level", level) || level != 3) continue;
+                std::string type_str;
+                if (read_first_line_trimmed(cdir + "/type", type_str) &&
+                    type_str != "Unified" && type_str != "Data") {
+                    continue;
+                }
+                std::string size_str;
+                uint64_t l3_bytes = 0;
+                if (!read_first_line_trimmed(cdir + "/size", size_str) ||
+                    !parse_cache_size_bytes(size_str, l3_bytes)) {
+                    continue;
+                }
+                topo.total_l3_bytes += l3_bytes;
+                visited_l3[static_cast<size_t>(cpu)] = true;
+                std::string shared_str;
+                if (read_first_line_trimmed(cdir + "/shared_cpu_list", shared_str)) {
+                    (void)for_each_cpu_in_list(shared_str, [&](int s) noexcept {
+                        if (s >= 0 && s <= max_cpu) visited_l3[static_cast<size_t>(s)] = true;
+                    });
+                }
+                break;
+            }
+        }
+
+        if (!visited_core[static_cast<size_t>(cpu)]) {
+            ++topo.phys_cores;
+            visited_core[static_cast<size_t>(cpu)] = true;
+            std::string sib_str;
+            if (read_first_line_trimmed(cpu_dir + "/topology/thread_siblings_list", sib_str)) {
+                (void)for_each_cpu_in_list(sib_str, [&](int s) noexcept {
+                    if (s >= 0 && s <= max_cpu) visited_core[static_cast<size_t>(s)] = true;
+                });
+            }
+        }
+    }
+#endif
+    return topo;
+}
+
 } // namespace mlma_woodbury_detail
+
+// Estimate aggregate L3 cache bytes effectively available to `active_threads`
+// within the process's CPU affinity set. Scales proportionally when
+// active_threads < allowed physical cores (e.g. --threads 48 on a 192c node)
+// and treats SMT siblings on the same physical core as sharing L3 capacity.
+// Falls back to 4 MiB/thread (standard 32 MiB / 8-core Zen CCD) when sysfs is unavailable.
+inline uint64_t detect_available_l3_bytes(int active_threads)
+{
+    const int threads = std::max(1, active_threads);
+    static const mlma_woodbury_detail::AffinityL3Topology topo =
+        mlma_woodbury_detail::query_affinity_l3_topology();
+    if (topo.total_l3_bytes > 0 && topo.phys_cores > 0) {
+        const uint64_t used_cores = static_cast<uint64_t>(std::min(threads, topo.phys_cores));
+        return (topo.total_l3_bytes * used_cores) / static_cast<uint64_t>(topo.phys_cores);
+    }
+    return static_cast<uint64_t>(threads) * (4ULL << 20);
+}
+
+// Resolve persistent int32 accumulator (P_i32) budget in bytes for quantized fast-mlma.
+//
+// Architectural invariants (for retuning on future CPUs / BLAS microkernels):
+//   In aocl_gemm_u8s8s32os32('r', 'n', 'n', M = kSnpTile, N_gemm = q_rows, K = N_samples),
+//   BLIS's 5-loop (JC -> PC(K) -> IC(M) -> JR -> IR) sweeps P_i32 (M x N_gemm x 4 B)
+//   roughly K / KC times per GEMM call (e.g. ~432 sweeps at N_samples=885k, KC=2048),
+//   whereas pre-reordered Q is streamed from DRAM only once per SNP sub-tile.
+//   - Too large (> ~15 MiB per 32 MiB CCD, e.g. >= 384 MiB across 24 Zen 4 CCDs):
+//     P_i32 + B_pack (KC x NC) + A_pack (MC x KC) evicts P_i32 from L3 on every KC step,
+//     causing tens of TB of DRAM R+W traffic (dropping 65 -> 51 TOP/s on 192c EPYC 9654).
+//     Do NOT auto-expand P_i32 to force 1 pass over Q when it exceeds L3 capacity.
+//   - Too small (< ~4 MiB per CCD, e.g. <= 100 MiB across 24 CCDs -> M < ~4k):
+//     starves intra-CCD IC parallelism across cores (dropping 65 -> 50 TOP/s on 192c).
+//   - Sweet spot: 3/8 (37.5%) of available aggregate L3 (= 12 MiB per 32 MiB CCD,
+//     or 288 MiB across 24 CCDs on 192c EPYC 9654), keeping both P_i32/CCD and M/core
+//     (~40 SNPs/core at q_rows=9216) invariant across core counts and automatically
+//     scaling on larger-L3 parts (e.g. 3D V-Cache) up to a 576 MiB cap.
+inline size_t resolve_mlma_p_budget_bytes(int requested_p_budget_mb, int active_threads)
+{
+    if (requested_p_budget_mb > 0) {
+        return static_cast<size_t>(std::max(16, requested_p_budget_mb)) << 20;
+    }
+    constexpr uint64_t kMinAutoPBytes = 32ULL << 20;  // keep M >= ~1k on small core counts
+    constexpr uint64_t kMaxAutoPBytes = 576ULL << 20; // cap single-buffer working set on huge-L3 SKUs
+    const uint64_t l3_bytes = detect_available_l3_bytes(active_threads);
+    const uint64_t target   = (l3_bytes * 3ULL) / 8ULL;
+    return static_cast<size_t>(std::clamp(target, kMinAutoPBytes, kMaxAutoPBytes));
+}
 
 // Return total AOCL pre-reorder buffer size in bytes across all tiles of q_uk,
 // or 0 when pre-reordering is unavailable/unsupported for this kernel/size.
@@ -650,14 +865,27 @@ inline bool should_auto_reorder_woodbury_uk(
     return reord_bytes <= (avail - kHeadroomReserve) / 2ULL;
 }
 
-// Resolve max q_rows per Q tile: explicit override (> 0) clamps to [256, 65536]
-// rounded to 64 rows; auto (<= 0) returns 8192 so P_i32 stays L3-resident per CCD.
+// Resolve max q_rows (N_gemm) per quantized Q tile: explicit override (> 0) clamps
+// to [256, 65536] rounded to 64 rows; auto (<= 0) returns 9216.
+//
+// Architectural invariants (for retuning on future CPUs / BLAS microkernels):
+//   1. Avoid ragged NC / CCD-panel remainders: on Zen 4 AOCL-DLP (NC=4096, NR=64,
+//      24 CCDs -> 24 * NR = 1536 cols per full 24-CCD wave), capping at 8192 forced
+//      k=20,000 Adaptive/Hybrid's 17,952-row 1-slice tail (> 2 * 8192 = 16,384) to
+//      split into 3 tiles [6016, 6016, 5920], leaving a ragged 1920-col (30-panel)
+//      second NC wave and repacking G_block_i8 4x per block. Raising auto max to
+//      9216 (6 * 1536) collapses that tail into 2 balanced tiles [9024, 8928] (3
+//      tiles total, +4.7 TOP/s on 192c EPYC 9654) and collapses k=10,000 Adaptive
+//      from 3 tiles to 2, while leaving k=20,000 2slice untouched at [8000 x 5].
+//   2. Do not make auto q_rows arbitrarily huge (e.g. >= 16k-24k): wider q_rows
+//      proportionally shrinks kSnpTile = P_budget / (ldP * 4) for a fixed L3 P_i32
+//      budget and inflates Q_lo_refine tile height during adaptive refinement.
 inline int resolve_mlma_q_rows(int requested_q_rows)
 {
     if (requested_q_rows > 0) {
         return std::clamp(((requested_q_rows + 63) / 64) * 64, 256, 65536);
     }
-    return 8192;
+    return 9216;
 }
 
 // Allocate balanced, 64-row-aligned, 4K-alias-free Q tiles covering [0, k)
@@ -2226,26 +2454,10 @@ inline void woodbury_xvx_diag_block_fast_i8(
         1;
     #endif
 
-    size_t max_ldP_block = 64;
-    for (size_t ti = 0; ti < num_tiles; ++ti) {
-        const int qr_t = q_uk.tiles[ti].q_rows;
-        int ldp_t = ((qr_t + 15) / 16) * 16;
-        if ((static_cast<size_t>(ldp_t) * sizeof(int32_t)) % 4096 == 0) ldp_t += 16;
-        max_ldP_block = std::max(max_ldP_block, static_cast<size_t>(std::max(qr_t, ldp_t)));
-    }
-    size_t eff_p_budget_bytes = 576ULL << 20; // covers ldP=8208 (qr=8192 + 4K pad) x bs=16384 (513 MiB) in 1 pass
-    if (p_budget_mb > 0) {
-        eff_p_budget_bytes = static_cast<size_t>(std::max(16, p_budget_mb)) << 20;
-    } else {
-        const size_t one_pass_bytes = max_ldP_block * static_cast<size_t>(bs) * sizeof(int32_t);
-        if (one_pass_bytes > eff_p_budget_bytes && one_pass_bytes <= (2048ULL << 20)) {
-            const uint64_t avail = detect_available_memory_bytes();
-            constexpr uint64_t kReserve = 8ULL << 30;
-            if (avail > kReserve + 2ULL * static_cast<uint64_t>(one_pass_bytes)) {
-                eff_p_budget_bytes = one_pass_bytes;
-            }
-        }
-    }
+    // Keep P_i32 strictly within the L3-derived budget (see resolve_mlma_p_budget_bytes):
+    // expanding P_i32 to cover `bs` in 1 pass overflows L3 across all ~N/KC inner-K
+    // sweeps, costing far more DRAM bandwidth than re-streaming pre-reordered Q.
+    const size_t eff_p_budget_bytes = resolve_mlma_p_budget_bytes(p_budget_mb, max_threads);
 
     for (size_t ti = 0; ti < num_tiles; ++ti) {
         const auto& tile = q_uk.tiles[ti];
@@ -2509,13 +2721,6 @@ inline void refine_adaptive_batch_fast_i8(
     double refine_gemm_s = 0.0;
     const int n = q_uk.n;
 
-#if GCTA_HAS_AOCL_S8_GEMM
-    const int kSampleTile = std::min(n, 8388608);
-    constexpr int kMaxBatchCols = 16384;
-#else
-    constexpr int kSampleTile = 8192;
-    constexpr int kMaxBatchCols = 1024;
-#endif
     const int max_threads =
     #ifdef _OPENMP
         std::max(1, omp_get_max_threads());
@@ -2523,12 +2728,33 @@ inline void refine_adaptive_batch_fast_i8(
         1;
     #endif
 
+#if GCTA_HAS_AOCL_S8_GEMM
+    const int kSampleTile = std::min(n, 8388608);
+    // Cap candidate sub-batch width by the same L3 P_i32 budget used in Stage 1 so
+    // P_hi_cand and P_lo_cand (executed sequentially) never spill L3 on tall Q_lo tiles.
+    size_t max_refine_ldP = 64;
+    for (const auto& t : q_uk.tiles) {
+        if (!t.has_lo_refine) continue;
+        int ldp_t = ((t.r_count + 15) / 16) * 16;
+        if ((static_cast<size_t>(ldp_t) * sizeof(int32_t)) % 4096 == 0) ldp_t += 16;
+        max_refine_ldP = std::max(max_refine_ldP, static_cast<size_t>(std::max(t.r_count, ldp_t)));
+    }
+    const size_t refine_p_budget = resolve_mlma_p_budget_bytes(0, max_threads);
+    const size_t refine_budget_cols = refine_p_budget / (max_refine_ldP * sizeof(int32_t));
+    const int max_batch_cols = std::clamp(
+        static_cast<int>(std::min<size_t>((refine_budget_cols / 64ULL) * 64ULL, 16384ULL)), 256, 16384);
+    const int kBatchCols = balanced_snp_tile_cols(m_cand, max_batch_cols);
+#else
+    constexpr int kSampleTile = 8192;
+    const int kBatchCols = balanced_snp_tile_cols(m_cand, 1024);
+#endif
+
     const double debias_2s = 1.0 + q_uk.delta_quant_2s;
     const double sig2e     = static_cast<double>(wb.sigma2_eff_f);
     std::vector<double> tail_norm_sq;
 
-    for (int c0 = 0; c0 < m_cand; c0 += kMaxBatchCols) {
-        const int c_len = std::min(kMaxBatchCols, m_cand - c0);
+    for (int c0 = 0; c0 < m_cand; c0 += kBatchCols) {
+        const int c_len = std::min(kBatchCols, m_cand - c0);
         tail_norm_sq.assign(static_cast<size_t>(c_len), 0.0);
         const int8_t* const sub_G_ptr = cand_G_ptr + static_cast<size_t>(c0) * static_cast<size_t>(ldG);
 

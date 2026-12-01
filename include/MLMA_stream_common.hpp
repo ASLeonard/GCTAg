@@ -749,7 +749,23 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
     }
     const int max_cands_by_mem = static_cast<int>(
         std::max<size_t>(256, static_cast<size_t>(refine_g_cap_bytes) / std::max<size_t>(1, static_cast<size_t>(ldG))));
-    const int refine_batch_target = std::clamp(std::max(2048, 64 * max_threads), 256, std::min(16384, max_cands_by_mem));
+    // Align the candidate flush threshold with ~90% of a single L3-resident refine
+    // P_i32 pass so adding one block's ~3.5% candidates typically executes in 1 pass
+    // inside refine_adaptive_batch_fast_i8 without splitting into smaller sub-batches.
+    size_t max_ref_ldP = 64;
+    for (const auto& t : q_uk.tiles) {
+        if (!t.has_lo_refine) continue;
+        int ldp_t = ((t.r_count + 15) / 16) * 16;
+        if ((static_cast<size_t>(ldp_t) * sizeof(int32_t)) % 4096 == 0) ldp_t += 16;
+        max_ref_ldP = std::max(max_ref_ldP, static_cast<size_t>(std::max(t.r_count, ldp_t)));
+    }
+    const size_t ref_l3_cols = resolve_mlma_p_budget_bytes(tuning.p_budget_mb, max_threads) /
+                               (max_ref_ldP * sizeof(int32_t));
+    const int max_cands_by_l3 = std::clamp(
+        static_cast<int>(((ref_l3_cols * 9ULL / 10ULL) / 64ULL) * 64ULL), 256, 16384);
+    const int refine_batch_target = std::clamp(
+        std::min(std::max(2048, 64 * max_threads), max_cands_by_l3),
+        256, std::min(16384, max_cands_by_mem));
 
     std::vector<PendingMlmaBlock> pending_blocks;
     int cand_count = 0;

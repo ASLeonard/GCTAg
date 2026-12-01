@@ -23,6 +23,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -85,6 +86,7 @@ struct MlmaProfileStats {
     uint64_t refined_snps = 0;
     int q_tiles = 0;
     int block_size = 0;
+    int p_budget_mb = 0;
     int reml_direct_io = 0;
     int reml_io_threads = 0;
     int reml_slot_mb = 0;
@@ -603,23 +605,30 @@ inline bool for_each_cpu_in_list(std::string_view sv, Fn&& fn) noexcept
 }
 
 struct AffinityL3Topology {
-    uint64_t total_l3_bytes = 0; // Sum of distinct L3 cache instances reachable from allowed CPUs
-    int      phys_cores     = 0; // Distinct physical cores in allowed CPU affinity mask
+    uint64_t total_l3_bytes = 0; // Sum of distinct L3 cache instances touched by the OpenMP team
+    int      l3_phys_cores  = 0; // Total physical cores belonging to those touched L3 instances
 };
 
-inline AffinityL3Topology query_affinity_l3_topology()
-{
-    AffinityL3Topology topo{};
 #if defined(__linux__) && defined(CPU_ALLOC)
-    std::vector<int> allowed_cpus;
+inline void append_current_thread_cpus(std::vector<uint8_t>& cpu_mask)
+{
     for (int max_cpus = 1024; max_cpus <= 65536; max_cpus *= 2) {
         cpu_set_t* const set = CPU_ALLOC(max_cpus);
         if (!set) break;
         const size_t set_size = CPU_ALLOC_SIZE(max_cpus);
         CPU_ZERO_S(set_size, set);
         if (::sched_getaffinity(0, set_size, set) == 0) {
+            int highest = -1;
             for (int c = 0; c < max_cpus; ++c) {
-                if (CPU_ISSET_S(c, set_size, set)) allowed_cpus.push_back(c);
+                if (CPU_ISSET_S(c, set_size, set)) highest = c;
+            }
+            if (highest >= 0) {
+                if (static_cast<size_t>(highest + 1) > cpu_mask.size()) {
+                    cpu_mask.resize(static_cast<size_t>(highest + 1), 0);
+                }
+                for (int c = 0; c <= highest; ++c) {
+                    if (CPU_ISSET_S(c, set_size, set)) cpu_mask[static_cast<size_t>(c)] = 1;
+                }
             }
             CPU_FREE(set);
             break;
@@ -628,75 +637,141 @@ inline AffinityL3Topology query_affinity_l3_topology()
         CPU_FREE(set);
         if (err != EINVAL) break;
     }
-    if (allowed_cpus.empty()) return topo;
+}
+#endif
 
-    const int max_cpu = allowed_cpus.back();
-    std::vector<bool> visited_l3(static_cast<size_t>(max_cpu + 1), false);
-    std::vector<bool> visited_core(static_cast<size_t>(max_cpu + 1), false);
+inline AffinityL3Topology aggregate_l3_topology_from_cpus(
+    const std::vector<uint8_t>& team_cpus,
+    std::string_view sys_cpu_root = "/sys/devices/system/cpu")
+{
+    AffinityL3Topology topo{};
+    if (team_cpus.empty()) return topo;
+
+    std::vector<bool> visited_l3(team_cpus.size(), false);
 
     // Preferred order puts index3 first (standard L3 index on x86-64 Zen/Xeon).
     constexpr int kCacheOrder[] = {3, 2, 4, 1, 0};
-    for (const int cpu : allowed_cpus) {
-        const std::string cpu_dir = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+    for (size_t cpu = 0; cpu < team_cpus.size(); ++cpu) {
+        if (!team_cpus[cpu]) continue;
+        if (cpu < visited_l3.size() && visited_l3[cpu]) continue;
 
-        if (!visited_l3[static_cast<size_t>(cpu)]) {
-            for (const int idx : kCacheOrder) {
-                const std::string cdir = cpu_dir + "/cache/index" + std::to_string(idx);
-                uint64_t level = 0;
-                if (!read_uint64_file(cdir + "/level", level) || level != 3) continue;
-                std::string type_str;
-                if (read_first_line_trimmed(cdir + "/type", type_str) &&
-                    type_str != "Unified" && type_str != "Data") {
-                    continue;
-                }
-                std::string size_str;
-                uint64_t l3_bytes = 0;
-                if (!read_first_line_trimmed(cdir + "/size", size_str) ||
-                    !parse_cache_size_bytes(size_str, l3_bytes)) {
-                    continue;
-                }
-                topo.total_l3_bytes += l3_bytes;
-                visited_l3[static_cast<size_t>(cpu)] = true;
-                std::string shared_str;
-                if (read_first_line_trimmed(cdir + "/shared_cpu_list", shared_str)) {
-                    (void)for_each_cpu_in_list(shared_str, [&](int s) noexcept {
-                        if (s >= 0 && s <= max_cpu) visited_l3[static_cast<size_t>(s)] = true;
-                    });
-                }
-                break;
+        const std::string cpu_dir = std::string(sys_cpu_root) + "/cpu" + std::to_string(cpu);
+        for (const int idx : kCacheOrder) {
+            const std::string cdir = cpu_dir + "/cache/index" + std::to_string(idx);
+            uint64_t level = 0;
+            if (!read_uint64_file(cdir + "/level", level) || level != 3) continue;
+            std::string type_str;
+            if (read_first_line_trimmed(cdir + "/type", type_str) &&
+                type_str != "Unified" && type_str != "Data") {
+                continue;
             }
-        }
+            std::string size_str;
+            uint64_t l3_bytes = 0;
+            if (!read_first_line_trimmed(cdir + "/size", size_str) ||
+                !parse_cache_size_bytes(size_str, l3_bytes)) {
+                continue;
+            }
 
-        if (!visited_core[static_cast<size_t>(cpu)]) {
-            ++topo.phys_cores;
-            visited_core[static_cast<size_t>(cpu)] = true;
+            topo.total_l3_bytes += l3_bytes;
+            visited_l3[cpu] = true;
+
+            int shared_logical = 0;
+            std::string shared_str;
+            if (read_first_line_trimmed(cdir + "/shared_cpu_list", shared_str)) {
+                (void)for_each_cpu_in_list(shared_str, [&](int s) {
+                    if (s >= 0) {
+                        ++shared_logical;
+                        if (static_cast<size_t>(s) >= visited_l3.size()) {
+                            visited_l3.resize(static_cast<size_t>(s + 1), false);
+                        }
+                        visited_l3[static_cast<size_t>(s)] = true;
+                    }
+                });
+            }
+
+            int smt_ways = 0;
             std::string sib_str;
             if (read_first_line_trimmed(cpu_dir + "/topology/thread_siblings_list", sib_str)) {
                 (void)for_each_cpu_in_list(sib_str, [&](int s) noexcept {
-                    if (s >= 0 && s <= max_cpu) visited_core[static_cast<size_t>(s)] = true;
+                    if (s >= 0) ++smt_ways;
                 });
             }
+            const int ccd_phys_cores = (shared_logical > 0)
+                ? std::max(1, shared_logical / std::max(1, smt_ways))
+                : 1;
+            topo.l3_phys_cores += ccd_phys_cores;
+            break;
         }
     }
-#endif
     return topo;
+}
+
+// Query aggregate L3 topology across the *entire* OpenMP worker team, not just
+// the calling thread: once an earlier `#pragma omp parallel` region runs under
+// OMP_PROC_BIND=spread/close, OpenMP narrows Thread 0's sched_getaffinity mask
+// to a single core (1 CCD = 32 MiB), so querying Thread 0 alone would severely
+// undercount L3 capacity.
+inline AffinityL3Topology query_omp_team_l3_topology(int active_threads)
+{
+    (void)active_threads;
+#if defined(__linux__) && defined(CPU_ALLOC)
+    const int n_thr = std::max(1, active_threads);
+    std::vector<uint8_t> team_cpus;
+#ifdef _OPENMP
+    if (!omp_in_parallel() && n_thr > 1) {
+        #pragma omp parallel num_threads(n_thr)
+        {
+            std::vector<uint8_t> local_cpus;
+            append_current_thread_cpus(local_cpus);
+            #pragma omp critical(gcta_l3_topo_merge)
+            {
+                if (local_cpus.size() > team_cpus.size()) {
+                    team_cpus.resize(local_cpus.size(), 0);
+                }
+                for (size_t c = 0; c < local_cpus.size(); ++c) {
+                    team_cpus[c] |= local_cpus[c];
+                }
+            }
+        }
+    } else {
+        append_current_thread_cpus(team_cpus);
+    }
+#else
+    append_current_thread_cpus(team_cpus);
+#endif
+    return aggregate_l3_topology_from_cpus(team_cpus);
+#else
+    return AffinityL3Topology{};
+#endif
 }
 
 } // namespace mlma_woodbury_detail
 
 // Estimate aggregate L3 cache bytes effectively available to `active_threads`
-// within the process's CPU affinity set. Scales proportionally when
-// active_threads < allowed physical cores (e.g. --threads 48 on a 192c node)
+// across the OpenMP worker team. Scales proportionally when active_threads <
+// physical cores across the touched L3 CCDs (e.g. --threads 48 under spread)
 // and treats SMT siblings on the same physical core as sharing L3 capacity.
 // Falls back to 4 MiB/thread (standard 32 MiB / 8-core Zen CCD) when sysfs is unavailable.
 inline uint64_t detect_available_l3_bytes(int active_threads)
 {
     const int threads = std::max(1, active_threads);
-    static const mlma_woodbury_detail::AffinityL3Topology topo =
-        mlma_woodbury_detail::query_affinity_l3_topology();
-    if (topo.total_l3_bytes > 0 && topo.phys_cores > 0) {
-        const uint64_t used_cores = static_cast<uint64_t>(std::min(threads, topo.phys_cores));
-        return (topo.total_l3_bytes * used_cores) / static_cast<uint64_t>(topo.phys_cores);
+    static std::mutex cache_mu;
+    static int cached_threads = 0;
+    static mlma_woodbury_detail::AffinityL3Topology cached_topo{};
+
+    mlma_woodbury_detail::AffinityL3Topology topo{};
+    {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        if (cached_threads != threads) {
+            cached_topo = mlma_woodbury_detail::query_omp_team_l3_topology(threads);
+            cached_threads = threads;
+        }
+        topo = cached_topo;
+    }
+
+    if (topo.total_l3_bytes > 0 && topo.l3_phys_cores > 0) {
+        const uint64_t used_cores = static_cast<uint64_t>(std::min(threads, topo.l3_phys_cores));
+        return (topo.total_l3_bytes * used_cores) / static_cast<uint64_t>(topo.l3_phys_cores);
     }
     return static_cast<uint64_t>(threads) * (4ULL << 20);
 }
@@ -2458,6 +2533,9 @@ inline void woodbury_xvx_diag_block_fast_i8(
     // expanding P_i32 to cover `bs` in 1 pass overflows L3 across all ~N/KC inner-K
     // sweeps, costing far more DRAM bandwidth than re-streaming pre-reordered Q.
     const size_t eff_p_budget_bytes = resolve_mlma_p_budget_bytes(p_budget_mb, max_threads);
+    if (prof) {
+        prof->p_budget_mb = static_cast<int>(eff_p_budget_bytes >> 20);
+    }
 
     for (size_t ti = 0; ti < num_tiles; ++ti) {
         const auto& tile = q_uk.tiles[ti];

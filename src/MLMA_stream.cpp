@@ -3462,14 +3462,14 @@ void MLMA::run(const gcta_cli::MlmaOptions& opts, const std::string& out_prefix)
             "reml_dio={} reml_io_t={} reml_slot_mb={} q_build_s={:.3f} q_reorder_s={:.3f} "
             "decode_s={:.3f} xvx_gemm_s={:.3f} refine_gemm_s={:.3f} xvx_reduce_s={:.3f} "
             "format_write_s={:.3f} total_s={:.3f} blocks={} valid_snps={} total_snps={} "
-            "refined_snps={} q_tiles={} block_size={}",
+            "refined_snps={} q_tiles={} block_size={} p_budget_mb={}",
             mlma_prof.reml_load_s, mlma_prof.reml_io_wait_s, mlma_prof.reml_unpack_s,
             mlma_prof.reml_direct_io, mlma_prof.reml_io_threads, mlma_prof.reml_slot_mb,
             mlma_prof.q_build_s, mlma_prof.q_reorder_s,
             mlma_prof.decode_s, mlma_prof.xvx_gemm_s, mlma_prof.refine_gemm_s,
             mlma_prof.xvx_reduce_s, mlma_prof.format_write_s, total_s, mlma_prof.blocks,
             mlma_prof.valid_snps, mlma_prof.total_snps, mlma_prof.refined_snps,
-            mlma_prof.q_tiles, mlma_prof.block_size));
+            mlma_prof.q_tiles, mlma_prof.block_size, mlma_prof.p_budget_mb));
     };
 
     const auto& r = opts.reml;

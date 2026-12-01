@@ -579,8 +579,10 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
                 prof->q_reorder_s += std::chrono::duration<double>(Clock::now() - t_qr0).count();
             }
         }
+        const size_t resolved_p_mb = resolve_mlma_p_budget_bytes(tuning.p_budget_mb, max_threads) >> 20;
         if (prof) {
             prof->q_tiles = static_cast<int>(q_uk.tiles.size());
+            prof->p_budget_mb = static_cast<int>(resolved_p_mb);
         }
         std::string reord_msg;
         if (q_uk.total_q_reordered_bytes() > 0) {
@@ -593,6 +595,7 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
                << ", tiles=" << q_uk.tiles.size()
                << ", Q_mem=" << std::format("{:.3f}", static_cast<double>(q_uk.total_q_bytes()) / (1024.0 * 1024.0 * 1024.0))
                << " GiB" << reord_msg
+               << ", P_budget=" << resolved_p_mb << " MiB"
                << ", delta_quant=" << std::format("{:.3e}", q_uk.delta_quant)
                << "." << std::endl;
     } else {

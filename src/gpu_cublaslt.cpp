@@ -752,7 +752,10 @@ void init(const GpuInitOptions& opts) {
     c.info.active = true;
     c.info.int8_imma = (sm >= 75);
     c.info.fp16_hmma = (sm >= 70);
-    c.info.fast_fp64 = (prop.singleToDoublePrecisionPerfRatio > 0 && prop.singleToDoublePrecisionPerfRatio <= 8);
+    int perf_ratio = 0;
+    const bool has_ratio = cuda_ok(cudaDeviceGetAttribute(
+        &perf_ratio, cudaDevAttrSingleToDoublePrecisionPerfRatio, opts.device_id));
+    c.info.fast_fp64 = has_ratio && (perf_ratio > 0 && perf_ratio <= 8);
     c.info.device_id = opts.device_id;
     c.info.sm_major = prop.major;
     c.info.sm_minor = prop.minor;

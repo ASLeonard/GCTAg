@@ -3612,7 +3612,7 @@ private:
                             use_direct = false;
                             direct_writer.close_silent();
                             if (::lseek(grm_writer->fd(), static_cast<off_t>(cur_file_off), SEEK_SET) == static_cast<off_t>(-1)) {
-                                throw std::runtime_error("lseek() failed on [" + grm_path + "]: " + errno_str());
+                                throw std::runtime_error("lseek() failed on [" + grm_path + "]: " + gcta_io::posix_errno_str());
                             }
                             write_buffer_with_cache_drop(grm_writer->fd(), out_raw, chunk_bytes, grm_path);
                             direct_buf.reset();
@@ -3850,7 +3850,7 @@ private:
                                 use_direct = false;
                                 direct_writer.close_silent();
                                 if (::lseek(grm_writer->fd(), static_cast<off_t>(cur_file_off), SEEK_SET) == static_cast<off_t>(-1)) {
-                                    throw std::runtime_error("lseek() failed on [" + grm_path + "]: " + errno_str());
+                                    throw std::runtime_error("lseek() failed on [" + grm_path + "]: " + gcta_io::posix_errno_str());
                                 }
                                 write_buffer_with_cache_drop(grm_writer->fd(), out_raw, strip_bytes, grm_path);
                                 direct_buf.reset();

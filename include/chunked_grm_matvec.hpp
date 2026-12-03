@@ -41,20 +41,17 @@
 #include <omp.h>
 
 #include "cpu.h"
+#include "gpu_cublaslt.hpp"
 #include "mem.hpp"
 
 namespace gcta_chunked {
 
 inline constexpr int kDefaultColTile = 4096;
 
-// Whether rSVD sketch/power passes should use BF16 GEMM by default.
-// Enabled automatically when AOCL-DLP / BLIS native BF16 GEMM is available (Zen 4).
-inline constexpr bool default_bf16_sketch() noexcept {
-#if GCTA_HAS_AOCL_BF16_GEMM
-    return true;
-#else
-    return false;
-#endif
+// Whether rSVD sketch/power passes should use 16-bit Tensor/VNNI GEMM by default.
+// Enabled automatically when AOCL-DLP BF16 or CUDA FP16 Tensor Cores are active.
+inline bool default_bf16_sketch() noexcept {
+    return (GCTA_HAS_AOCL_BF16_GEMM != 0) || gcta_gpu::has_fp16_hmma();
 }
 
 struct MatvecStats {
@@ -257,47 +254,34 @@ inline void parallel_zero_matrix(Eigen::Matrix<Scalar, Eigen::Dynamic, Eigen::Dy
 // Cache-blocked 64x64 mirror of upper triangle (r <= c) into strict lower triangle (r > c)
 // of a column-major dim x dim BF16 tile (parallelized over all nblk*(nblk+1)/2 upper blocks
 // so high core counts >= 192 stay saturated without triangular load skew).
-inline void mirror_upper_to_lower_bf16(uint16_t* T_bf16, int dim) noexcept {
-    constexpr int kMir = 64;
-    if (dim <= 1) return;
-    const int nblk = (dim + kMir - 1) / kMir;
-    const int total_upper = nblk * (nblk + 1) / 2;
-    #pragma omp parallel for schedule(static) if (dim >= 256)
-    for (int idx = 0; idx < total_upper; ++idx) {
-        int bj = static_cast<int>((std::sqrt(8.0 * static_cast<double>(idx) + 1.0) - 1.0) * 0.5);
-        while ((bj + 1) * (bj + 2) / 2 <= idx) ++bj;
-        while (bj * (bj + 1) / 2 > idx) --bj;
-        const int bi = idx - bj * (bj + 1) / 2;
-
-        const int r0 = bi * kMir;
-        const int r1 = std::min(dim, r0 + kMir);
-        const int rlen = r1 - r0;
-        const int c0 = bj * kMir;
-        const int c1 = std::min(dim, c0 + kMir);
-        const int clen = c1 - c0;
-
-        if (bi < bj) {
-            alignas(64) uint16_t blk[kMir][kMir + 4];
-            for (int dc = 0; dc < clen; ++dc) {
-                const uint16_t* __restrict__ src =
-                    T_bf16 + r0 + static_cast<size_t>(c0 + dc) * static_cast<size_t>(dim);
-                for (int dr = 0; dr < rlen; ++dr) {
-                    blk[dr][dc] = src[dr];
-                }
-            }
-            for (int dr = 0; dr < rlen; ++dr) {
-                std::memcpy(T_bf16 + c0 + static_cast<size_t>(r0 + dr) * static_cast<size_t>(dim),
-                            blk[dr], static_cast<size_t>(clen) * sizeof(uint16_t));
-            }
-        } else {
-            for (int c = c0; c < c1; ++c) {
-                const uint16_t* __restrict__ src_col =
-                    T_bf16 + static_cast<size_t>(c) * static_cast<size_t>(dim);
-                for (int r = c0; r < c; ++r) {
-                    T_bf16[c + static_cast<size_t>(r) * static_cast<size_t>(dim)] = src_col[r];
-                }
-            }
+template <bool UseFp16>
+inline void convert_colmajor_f32_to_16(
+    const float* src, gcta_blas_int ld_src,
+    uint16_t* dst, gcta_blas_int ld_dst,
+    gcta_blas_int rows, gcta_blas_int cols) noexcept
+{
+    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    if (rows <= 0 || cols <= 0) return;
+    auto conv = [](const float* s, uint16_t* d, size_t count) noexcept {
+        if constexpr (UseFp16) { gcta_f32_to_fp16_rne(s, d, count); }
+        else                   { gcta_f32_to_bf16_rne(s, d, count); }
+    };
+    if (ld_src == rows && ld_dst == rows && total >= 32768) {
+        #pragma omp parallel
+        {
+            const int tid = omp_get_thread_num();
+            const int nt  = omp_get_num_threads();
+            const size_t lo = (total * static_cast<size_t>(tid)) / static_cast<size_t>(nt);
+            const size_t hi = (total * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nt);
+            if (hi > lo) conv(src + lo, dst + lo, hi - lo);
         }
+        return;
+    }
+    #pragma omp parallel for schedule(static) if (total >= 32768)
+    for (gcta_blas_int c = 0; c < cols; ++c) {
+        conv(src + static_cast<size_t>(c) * static_cast<size_t>(ld_src),
+             dst + static_cast<size_t>(c) * static_cast<size_t>(ld_dst),
+             static_cast<size_t>(rows));
     }
 }
 
@@ -305,39 +289,315 @@ inline void convert_colmajor_f32_to_bf16(
     const float* src, gcta_blas_int ld_src,
     uint16_t* dst, gcta_blas_int rows, gcta_blas_int cols) noexcept
 {
-    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(cols);
-    if (rows <= 0 || cols <= 0) return;
-    if (ld_src == rows && total >= 32768) {
-        #pragma omp parallel
-        {
-            const int tid = omp_get_thread_num();
-            const int nt  = omp_get_num_threads();
-            const size_t lo = (total * static_cast<size_t>(tid)) / static_cast<size_t>(nt);
-            const size_t hi = (total * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nt);
-            if (hi > lo) {
-                gcta_f32_to_bf16_rne(src + lo, dst + lo, hi - lo);
+    convert_colmajor_f32_to_16<false>(src, ld_src, dst, rows, rows, cols);
+}
+
+template <typename Elem, bool UseFp16 = true>
+inline void copy_colmajor_f32_to_elem(
+    const float* src, gcta_blas_int ld_src,
+    Elem* dst, gcta_blas_int ld_dst,
+    gcta_blas_int rows, gcta_blas_int cols) noexcept
+{
+    if constexpr (std::is_same_v<Elem, uint16_t>) {
+        convert_colmajor_f32_to_16<UseFp16>(src, ld_src, dst, ld_dst, rows, cols);
+    } else {
+        const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+        #pragma omp parallel for schedule(static) if (total >= 32768)
+        for (gcta_blas_int c = 0; c < cols; ++c) {
+            std::memcpy(dst + static_cast<size_t>(c) * static_cast<size_t>(ld_dst),
+                        src + static_cast<size_t>(c) * static_cast<size_t>(ld_src),
+                        static_cast<size_t>(rows) * sizeof(float));
+        }
+    }
+}
+
+template <typename Elem, bool UseFp16 = true>
+inline void unpack_upper_diag_to_elem_symm(
+    const float* K_jj, gcta_blas_int ldK,
+    Elem* dst, gcta_blas_int ldD, int dim) noexcept
+{
+    #pragma omp parallel for schedule(guided) if (dim >= 256)
+    for (int c = 0; c < dim; ++c) {
+        const float* src_col = K_jj + static_cast<size_t>(c) * static_cast<size_t>(ldK);
+        Elem* dst_col = dst + static_cast<size_t>(c) * static_cast<size_t>(ldD);
+        if constexpr (std::is_same_v<Elem, uint16_t>) {
+            if constexpr (UseFp16) gcta_f32_to_fp16_rne(src_col, dst_col, static_cast<size_t>(c + 1));
+            else                   gcta_f32_to_bf16_rne(src_col, dst_col, static_cast<size_t>(c + 1));
+        } else {
+            std::memcpy(dst_col, src_col, static_cast<size_t>(c + 1) * sizeof(float));
+        }
+    }
+    constexpr int kBlk = 64;
+    const int nblk = (dim + kBlk - 1) / kBlk;
+    #pragma omp parallel for schedule(dynamic, 1) if (dim >= 256)
+    for (int bj = 0; bj < nblk; ++bj) {
+        const int c0 = bj * kBlk, c1 = std::min(dim, c0 + kBlk);
+        for (int bi = 0; bi < bj; ++bi) {
+            const int r0 = bi * kBlk, r1 = std::min(dim, r0 + kBlk);
+            for (int dc = c0; dc < c1; ++dc) {
+                const Elem* src_col = dst + static_cast<size_t>(dc) * static_cast<size_t>(ldD);
+                for (int dr = r0; dr < r1; ++dr) {
+                    dst[dc + static_cast<size_t>(dr) * static_cast<size_t>(ldD)] = src_col[dr];
+                }
             }
         }
-        return;
+        for (int c = c0; c < c1; ++c) {
+            const Elem* src_col = dst + static_cast<size_t>(c) * static_cast<size_t>(ldD);
+            for (int r = c0; r < c; ++r) {
+                dst[c + static_cast<size_t>(r) * static_cast<size_t>(ldD)] = src_col[r];
+            }
+        }
     }
-    #pragma omp parallel for schedule(static) if (total >= 32768)
-    for (gcta_blas_int c = 0; c < cols; ++c) {
-        gcta_f32_to_bf16_rne(
-            src + static_cast<size_t>(c) * static_cast<size_t>(ld_src),
-            dst + static_cast<size_t>(c) * static_cast<size_t>(rows),
-            static_cast<size_t>(rows));
+}
+
+template <typename Elem, bool UseFp16 = true>
+inline void unpack_lower_diag_to_elem_symm(
+    const float* K_jj, gcta_blas_int ldK,
+    Elem* dst, gcta_blas_int ldD, int dim) noexcept
+{
+    #pragma omp parallel for schedule(guided) if (dim >= 256)
+    for (int c = 0; c < dim; ++c) {
+        const float* src_col = K_jj + static_cast<size_t>(c) * static_cast<size_t>(ldK) + c;
+        Elem* dst_col = dst + static_cast<size_t>(c) * static_cast<size_t>(ldD) + c;
+        const size_t len = static_cast<size_t>(dim - c);
+        if constexpr (std::is_same_v<Elem, uint16_t>) {
+            if constexpr (UseFp16) gcta_f32_to_fp16_rne(src_col, dst_col, len);
+            else                   gcta_f32_to_bf16_rne(src_col, dst_col, len);
+        } else {
+            std::memcpy(dst_col, src_col, len * sizeof(float));
+        }
+    }
+    constexpr int kBlk = 64;
+    const int nblk = (dim + kBlk - 1) / kBlk;
+    #pragma omp parallel for schedule(dynamic, 1) if (dim >= 256)
+    for (int bj = 0; bj < nblk; ++bj) {
+        const int c0 = bj * kBlk, c1 = std::min(dim, c0 + kBlk);
+        for (int c = c0; c < c1; ++c) {
+            const Elem* src_col = dst + static_cast<size_t>(c) * static_cast<size_t>(ldD);
+            for (int r = c + 1; r < c1; ++r) {
+                dst[c + static_cast<size_t>(r) * static_cast<size_t>(ldD)] = src_col[r];
+            }
+        }
+        for (int bi = bj + 1; bi < nblk; ++bi) {
+            const int r0 = bi * kBlk, r1 = std::min(dim, r0 + kBlk);
+            for (int dc = c0; dc < c1; ++dc) {
+                const Elem* src_col = dst + static_cast<size_t>(dc) * static_cast<size_t>(ldD);
+                for (int dr = r0; dr < r1; ++dr) {
+                    dst[dc + static_cast<size_t>(dr) * static_cast<size_t>(ldD)] = src_col[dr];
+                }
+            }
+        }
+    }
+}
+
+template <bool Fp16ToBf16>
+inline void convert_16_to_16_contiguous(
+    const uint16_t* src, uint16_t* dst, size_t total) noexcept
+{
+    if (total == 0) return;
+    #pragma omp parallel if (total >= 32768)
+    {
+        const int tid = omp_get_thread_num();
+        const int nt  = omp_get_num_threads();
+        const size_t lo = (total * static_cast<size_t>(tid)) / static_cast<size_t>(nt);
+        const size_t hi = (total * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nt);
+        constexpr size_t kBuf = 1024;
+        float fbuf[kBuf];
+        for (size_t pos = lo; pos < hi; pos += kBuf) {
+            const size_t cnt = std::min(kBuf, hi - pos);
+            if constexpr (Fp16ToBf16) {
+                gcta_fp16_to_f32(src + pos, fbuf, cnt);
+                gcta_f32_to_bf16_rne(fbuf, dst + pos, cnt);
+            } else {
+                gcta_bf16_to_f32(src + pos, fbuf, cnt);
+                gcta_f32_to_fp16_rne(fbuf, dst + pos, cnt);
+            }
+        }
     }
 }
 
 } // namespace detail
 
+// Unified CPU/GPU tiled symmetric matvec executor shared by dense_upper_symm_f32,
+// chunked_symmetric_matvec_f32, PackedGrmFp16::symm_large_k, and ChunkedGrmReader.
+class SymmTileBackend {
+public:
+    enum class Mode : uint8_t { Fp32Cpu, Bf16Cpu, Fp32Gpu, Fp16Gpu };
+
+    int init(bool want_16bit, int n, int cols, size_t max_tile_elems,
+             bool allow_gpu, bool require_single_panel,
+             AlignedRawBuffer<uint16_t, 64>* ext16 = nullptr,
+             AlignedRawBuffer<float, 64>* ext32 = nullptr)
+    {
+        release();
+        n_ = n;
+        cols_ = cols;
+        panel_cols_ = cols;
+        if (allow_gpu && gcta_gpu::has_fp16_hmma()) {
+            const auto gpu_mode = want_16bit
+                ? gcta_gpu::SymmTileExecutor::ElemMode::Fp16
+                : gcta_gpu::SymmTileExecutor::ElemMode::Fp32;
+            const int p = gpu_exec_.init(gpu_mode, n, cols, max_tile_elems);
+            if (p > 0 && (!require_single_panel || p == cols)) {
+                mode_ = want_16bit ? Mode::Fp16Gpu : Mode::Fp32Gpu;
+                panel_cols_ = p;
+                return p;
+            }
+            gpu_exec_.release();
+        }
+        mode_ = want_16bit ? Mode::Bf16Cpu : Mode::Fp32Cpu;
+        ext16_ = ext16;
+        ext32_ = ext32;
+        if (want_16bit) {
+            if (ext16_) { if (ext16_->size() < max_tile_elems) ext16_->resize(max_tile_elems); }
+            else if (local_t16_.size() < max_tile_elems) local_t16_.resize(max_tile_elems);
+        } else if (max_tile_elems > 0 && ext32_ && ext32_->size() < max_tile_elems) {
+            ext32_->resize(max_tile_elems);
+        }
+        return cols;
+    }
+
+    Mode mode() const noexcept { return mode_; }
+    bool is_gpu() const noexcept { return mode_ == Mode::Fp16Gpu || mode_ == Mode::Fp32Gpu; }
+    bool is_16bit() const noexcept { return mode_ == Mode::Bf16Cpu || mode_ == Mode::Fp16Gpu; }
+    bool is_fp16() const noexcept { return mode_ == Mode::Fp16Gpu; }
+    int panel_cols() const noexcept { return panel_cols_; }
+
+    bool begin_panel(int c0, int cur_cols, const float* X_f32, gcta_blas_int ldX,
+                     const uint16_t* X_16_pre, float* Y_f32, gcta_blas_int ldY,
+                     bool x_16_is_fp16 = false)
+    {
+        cur_cols_ = cur_cols;
+        if (is_gpu()) {
+            const uint16_t* x16_gpu = nullptr;
+            if (is_16bit() && X_16_pre != nullptr) {
+                if (x_16_is_fp16) {
+                    x16_gpu = X_16_pre;
+                } else {
+                    const size_t full_elems = static_cast<size_t>(n_) * static_cast<size_t>(std::max(cols_, c0 + cur_cols));
+                    if (x_16_local_.size() < full_elems) x_16_local_.resize(full_elems);
+                    const size_t off = static_cast<size_t>(c0) * static_cast<size_t>(n_);
+                    const size_t cnt = static_cast<size_t>(cur_cols) * static_cast<size_t>(n_);
+                    detail::convert_16_to_16_contiguous<false>(X_16_pre + off, x_16_local_.data() + off, cnt);
+                    x16_gpu = x_16_local_.data();
+                }
+            }
+            return gpu_exec_.begin_panel(c0, cur_cols, X_f32, static_cast<int>(ldX), x16_gpu);
+        }
+        X_f32_ = X_f32 ? (X_f32 + static_cast<size_t>(c0) * static_cast<size_t>(ldX)) : nullptr;
+        ldX_ = ldX;
+        Y_f32_ = Y_f32 + static_cast<size_t>(c0) * static_cast<size_t>(ldY);
+        ldY_ = ldY;
+        if (mode_ == Mode::Bf16Cpu) {
+            ldX_16_ = static_cast<gcta_blas_int>(n_);
+            if (X_16_pre != nullptr) {
+                const uint16_t* panel_src = X_16_pre + static_cast<size_t>(c0) * static_cast<size_t>(n_);
+                if (!x_16_is_fp16) {
+                    X_16_ = panel_src;
+                } else {
+                    const size_t need_x = static_cast<size_t>(n_) * static_cast<size_t>(cur_cols);
+                    if (x_16_local_.size() < need_x) x_16_local_.resize(need_x);
+                    detail::convert_16_to_16_contiguous<true>(panel_src, x_16_local_.data(), need_x);
+                    X_16_ = x_16_local_.data();
+                }
+            } else {
+                const size_t need_x = static_cast<size_t>(n_) * static_cast<size_t>(cur_cols);
+                if (x_16_local_.size() < need_x) x_16_local_.resize(need_x);
+                detail::convert_colmajor_f32_to_16<false>(
+                    X_f32_, ldX_, x_16_local_.data(), ldX_16_,
+                    static_cast<gcta_blas_int>(n_), static_cast<gcta_blas_int>(cur_cols));
+                X_16_ = x_16_local_.data();
+            }
+        }
+        return true;
+    }
+
+    void* acquire_slot(int slot) {
+        if (is_gpu()) return gpu_exec_.acquire_tile_host_slot(slot);
+        if (mode_ == Mode::Bf16Cpu) return ext16_ ? ext16_->data() : local_t16_.data();
+        return ext32_ ? ext32_->data() : nullptr;
+    }
+
+    void copy_offdiag(void* dst, int ld_dst, const float* src, gcta_blas_int ld_src, int rows, int cols) noexcept {
+        if (is_fp16())         detail::copy_colmajor_f32_to_elem<uint16_t, true>(src, ld_src, static_cast<uint16_t*>(dst), ld_dst, rows, cols);
+        else if (is_16bit())   detail::copy_colmajor_f32_to_elem<uint16_t, false>(src, ld_src, static_cast<uint16_t*>(dst), ld_dst, rows, cols);
+        else                   detail::copy_colmajor_f32_to_elem<float>(src, ld_src, static_cast<float*>(dst), ld_dst, rows, cols);
+    }
+
+    void unpack_diag(void* dst, int ldD, const float* src, gcta_blas_int ld_src, int dim, bool upper) noexcept {
+        if (upper) {
+            if (is_fp16())       detail::unpack_upper_diag_to_elem_symm<uint16_t, true>(src, ld_src, static_cast<uint16_t*>(dst), ldD, dim);
+            else if (is_16bit()) detail::unpack_upper_diag_to_elem_symm<uint16_t, false>(src, ld_src, static_cast<uint16_t*>(dst), ldD, dim);
+            else                 detail::unpack_upper_diag_to_elem_symm<float>(src, ld_src, static_cast<float*>(dst), ldD, dim);
+        } else {
+            if (is_fp16())       detail::unpack_lower_diag_to_elem_symm<uint16_t, true>(src, ld_src, static_cast<uint16_t*>(dst), ldD, dim);
+            else if (is_16bit()) detail::unpack_lower_diag_to_elem_symm<uint16_t, false>(src, ld_src, static_cast<uint16_t*>(dst), ldD, dim);
+            else                 detail::unpack_lower_diag_to_elem_symm<float>(src, ld_src, static_cast<float*>(dst), ldD, dim);
+        }
+    }
+
+    bool submit_offdiag(int slot, int t_rows, int t_cols, int ldT, int rs, int cs,
+                        bool t_is_transposed_for_rs, const void* direct_ptr = nullptr)
+    {
+        if (is_gpu()) {
+            return gpu_exec_.submit_offdiag_tile(slot, t_rows, t_cols, ldT, rs, cs, t_is_transposed_for_rs);
+        }
+        const int rows_i = t_is_transposed_for_rs ? t_cols : t_rows;
+        const int cols_j = t_is_transposed_for_rs ? t_rows : t_cols;
+        const char t_rs = t_is_transposed_for_rs ? 'T' : 'N';
+        const char t_cs = t_is_transposed_for_rs ? 'N' : 'T';
+        if (mode_ == Mode::Bf16Cpu) {
+            const uint16_t* T = static_cast<const uint16_t*>(direct_ptr ? direct_ptr : acquire_slot(slot));
+            gcta_gemm_bf16bf16f32_colmajor(t_rs, 'N', rows_i, cur_cols_, cols_j, 1.0f, T, ldT, X_16_ + cs, ldX_16_, 1.0f, Y_f32_ + rs, ldY_);
+            gcta_gemm_bf16bf16f32_colmajor(t_cs, 'N', cols_j, cur_cols_, rows_i, 1.0f, T, ldT, X_16_ + rs, ldX_16_, 1.0f, Y_f32_ + cs, ldY_);
+        } else {
+            const float* T = static_cast<const float*>(direct_ptr ? direct_ptr : acquire_slot(slot));
+            cblas_sgemm(CblasColMajor, t_rs == 'T' ? CblasTrans : CblasNoTrans, CblasNoTrans,
+                        rows_i, cur_cols_, cols_j, 1.0f, T, ldT, X_f32_ + cs, ldX_, 1.0f, Y_f32_ + rs, ldY_);
+            cblas_sgemm(CblasColMajor, t_cs == 'T' ? CblasTrans : CblasNoTrans, CblasNoTrans,
+                        cols_j, cur_cols_, rows_i, 1.0f, T, ldT, X_f32_ + rs, ldX_, 1.0f, Y_f32_ + cs, ldY_);
+        }
+        return true;
+    }
+
+    bool submit_diag(int slot, int dim, int ldD, int rs, char tri = 'F', const void* direct_ptr = nullptr) {
+        if (is_gpu()) return gpu_exec_.submit_diag_tile(slot, dim, ldD, rs);
+        if (mode_ == Mode::Bf16Cpu) {
+            const uint16_t* D = static_cast<const uint16_t*>(direct_ptr ? direct_ptr : acquire_slot(slot));
+            gcta_gemm_bf16bf16f32_colmajor('N', 'N', dim, cur_cols_, dim, 1.0f, D, ldD, X_16_ + rs, ldX_16_, 1.0f, Y_f32_ + rs, ldY_);
+        } else {
+            const float* D = static_cast<const float*>(direct_ptr ? direct_ptr : acquire_slot(slot));
+            if (tri == 'F') {
+                cblas_sgemm(CblasColMajor, CblasNoTrans, CblasNoTrans,
+                            dim, cur_cols_, dim, 1.0f, D, ldD, X_f32_ + rs, ldX_, 1.0f, Y_f32_ + rs, ldY_);
+            } else {
+                cblas_ssymm(CblasColMajor, CblasLeft, (tri == 'U') ? CblasUpper : CblasLower,
+                            dim, cur_cols_, 1.0f, D, ldD, X_f32_ + rs, ldX_, 1.0f, Y_f32_ + rs, ldY_);
+            }
+        }
+        return true;
+    }
+
+    bool finish_panel(int c0, int cur_cols, float* Y_f32, gcta_blas_int ldY) {
+        return !is_gpu() || gpu_exec_.finish_panel(c0, cur_cols, Y_f32, static_cast<int>(ldY));
+    }
+
+    void release() noexcept { gpu_exec_.release(); }
+
+private:
+    gcta_gpu::SymmTileExecutor gpu_exec_;
+    Mode mode_ = Mode::Fp32Cpu;
+    int n_ = 0, cols_ = 0, panel_cols_ = 0, cur_cols_ = 0;
+    const float* X_f32_ = nullptr;
+    const uint16_t* X_16_ = nullptr;
+    float* Y_f32_ = nullptr;
+    gcta_blas_int ldX_ = 0, ldY_ = 0, ldX_16_ = 0;
+    AlignedRawBuffer<uint16_t, 64>* ext16_ = nullptr;
+    AlignedRawBuffer<float, 64>*    ext32_ = nullptr;
+    AlignedRawBuffer<uint16_t, 64>  local_t16_, x_16_local_;
+};
+
 // Upper-triangular tiled dense symmetric matvec: Y = K * X
-// where K is n x n ColMajor float32 with ONLY its upper triangle (r <= c) valid.
-// - When use_bf16 == false (exact FP32): replaces monolithic cblas_ssymm with
-//   zero-copy 4096x4096 upper-triangular cblas_sgemm (>96% of FLOPs) + diagonal cblas_ssymm.
-// - When use_bf16 == true: converts X once to BF16 and tiles K in 4096x4096 L3-resident
-//   BF16 blocks (mirroring diagonal blocks in scratch), executing via
-//   gcta_gemm_bf16bf16f32_colmajor (Zen 4 AVX-512 BF16 vdpbf16ps under AOCL-DLP).
 inline Eigen::MatrixXf dense_upper_symm_f32(
     const Eigen::MatrixXf& K,
     const Eigen::Ref<const Eigen::MatrixXf>& X,
@@ -355,117 +615,69 @@ inline Eigen::MatrixXf dense_upper_symm_f32(
     const gcta_blas_int ldK = static_cast<gcta_blas_int>(K.outerStride());
     const gcta_blas_int ldX = static_cast<gcta_blas_int>(X.outerStride());
     const gcta_blas_int ldY = static_cast<gcta_blas_int>(n);
+    constexpr int kTile = kDefaultColTile;
 
-    if (!use_bf16) {
-        if (cols == 1) {
-            cblas_ssymv(CblasColMajor, CblasUpper,
-                        static_cast<gcta_blas_int>(n), 1.0f,
-                        K_ptr, ldK, X_ptr, 1, 0.0f, Y_ptr, 1);
-            return Y;
-        }
-        constexpr int kTile = kDefaultColTile;
-        if (n <= kTile || cols < 128) {
-            cblas_ssymm(CblasColMajor, CblasLeft, CblasUpper,
-                        static_cast<gcta_blas_int>(n), static_cast<gcta_blas_int>(cols),
-                        1.0f, K_ptr, ldK, X_ptr, ldX, 0.0f, Y_ptr, ldY);
-            return Y;
-        }
+    if (use_bf16 || (gcta_gpu::has_fp16_hmma() && cols >= 128)) {
+        const int tile_cap_pad = ((std::min(n, kTile) + 15) / 16) * 16;
+        const size_t max_tile_elems = static_cast<size_t>(tile_cap_pad) * tile_cap_pad;
+        for (bool allow_gpu : {gcta_gpu::has_fp16_hmma() && cols >= 128, false}) {
+            if (!allow_gpu && !use_bf16) break;
+            SymmTileBackend exec;
+            const int panel_cols = exec.init(use_bf16, n, cols, max_tile_elems, allow_gpu, false);
+            if (!use_bf16 && !exec.is_gpu()) break;
+            if (!exec.is_gpu()) detail::parallel_zero_matrix(Y);
 
-        detail::parallel_zero_matrix(Y);
-        const int m = (n + kTile - 1) / kTile;
-        for (int j = 0; j < m; ++j) {
-            const int cs = j * kTile;
-            const int ce = std::min(n, cs + kTile);
-            const gcta_blas_int cols_j = static_cast<gcta_blas_int>(ce - cs);
-
-            for (int i = 0; i < j; ++i) {
-                const int rs = i * kTile;
-                const gcta_blas_int rows_i = static_cast<gcta_blas_int>(kTile);
-                const float* K_ij = K_ptr + rs + static_cast<size_t>(cs) * static_cast<size_t>(ldK);
-
-                cblas_sgemm(CblasColMajor, CblasNoTrans, CblasNoTrans,
-                            rows_i, static_cast<gcta_blas_int>(cols), cols_j,
-                            1.0f, K_ij, ldK,
-                            X_ptr + cs, ldX,
-                            1.0f, Y_ptr + rs, ldY);
-                cblas_sgemm(CblasColMajor, CblasTrans, CblasNoTrans,
-                            cols_j, static_cast<gcta_blas_int>(cols), rows_i,
-                            1.0f, K_ij, ldK,
-                            X_ptr + rs, ldX,
-                            1.0f, Y_ptr + cs, ldY);
+            const int m = (n + kTile - 1) / kTile;
+            bool ok = (panel_cols > 0);
+            for (int c0 = 0; c0 < cols && ok; c0 += panel_cols) {
+                const int cur_cols = std::min(panel_cols, cols - c0);
+                if (!exec.begin_panel(c0, cur_cols, X_ptr, ldX, nullptr, Y_ptr, ldY)) { ok = false; break; }
+                int slot = 0;
+                for (int j = 0; j < m && ok; ++j) {
+                    const int cs = j * kTile, cols_j = std::min(n, cs + kTile) - cs;
+                    for (int i = 0; i < j && ok; ++i) {
+                        const int rs = i * kTile, rows_i = kTile, ldT = ((rows_i + 15) / 16) * 16;
+                        slot ^= 1;
+                        void* host_t = exec.acquire_slot(slot);
+                        if (!host_t) { ok = false; break; }
+                        exec.copy_offdiag(host_t, ldT, K_ptr + rs + static_cast<size_t>(cs) * ldK, ldK, rows_i, cols_j);
+                        ok = exec.submit_offdiag(slot, rows_i, cols_j, ldT, rs, cs, false);
+                    }
+                    if (!ok) break;
+                    const int ldD = ((cols_j + 15) / 16) * 16;
+                    slot ^= 1;
+                    void* host_d = exec.acquire_slot(slot);
+                    if (!host_d) { ok = false; break; }
+                    exec.unpack_diag(host_d, ldD, K_ptr + cs + static_cast<size_t>(cs) * ldK, ldK, cols_j, true);
+                    ok = exec.submit_diag(slot, cols_j, ldD, cs);
+                }
+                if (ok && !exec.finish_panel(c0, cur_cols, Y_ptr, ldY)) ok = false;
             }
-
-            const float* K_jj = K_ptr + cs + static_cast<size_t>(cs) * static_cast<size_t>(ldK);
-            cblas_ssymm(CblasColMajor, CblasLeft, CblasUpper,
-                        cols_j, static_cast<gcta_blas_int>(cols),
-                        1.0f, K_jj, ldK,
-                        X_ptr + cs, ldX,
-                        1.0f, Y_ptr + cs, ldY);
+            if (ok) return Y;
+            if (!allow_gpu) break;
         }
-        return Y;
     }
 
-    // BF16 tiled path
+    if (cols == 1) {
+        cblas_ssymv(CblasColMajor, CblasUpper, n, 1.0f, K_ptr, ldK, X_ptr, 1, 0.0f, Y_ptr, 1);
+        return Y;
+    }
+    if (n <= kTile || cols < 128) {
+        cblas_ssymm(CblasColMajor, CblasLeft, CblasUpper, n, cols, 1.0f, K_ptr, ldK, X_ptr, ldX, 0.0f, Y_ptr, ldY);
+        return Y;
+    }
     detail::parallel_zero_matrix(Y);
-
-    AlignedRawBuffer<uint16_t, 64> X_bf16;
-    X_bf16.resize(static_cast<size_t>(n) * static_cast<size_t>(cols));
-    detail::convert_colmajor_f32_to_bf16(
-        X_ptr, ldX, X_bf16.data(),
-        static_cast<gcta_blas_int>(n), static_cast<gcta_blas_int>(cols));
-
-    constexpr int kTile = kDefaultColTile;
-    const int tile_cap = std::min(n, kTile);
-    AlignedRawBuffer<uint16_t, 64> T_bf16(static_cast<size_t>(tile_cap) * static_cast<size_t>(tile_cap));
-
     const int m = (n + kTile - 1) / kTile;
     for (int j = 0; j < m; ++j) {
-        const int cs = j * kTile;
-        const int ce = std::min(n, cs + kTile);
-        const int cols_j = ce - cs;
-
+        const int cs = j * kTile, cols_j = std::min(n, cs + kTile) - cs;
         for (int i = 0; i < j; ++i) {
             const int rs = i * kTile;
-            const int rows_i = kTile;
-            const float* K_ij = K_ptr + rs + static_cast<size_t>(cs) * static_cast<size_t>(ldK);
-
-            detail::convert_colmajor_f32_to_bf16(
-                K_ij, ldK, T_bf16.data(),
-                static_cast<gcta_blas_int>(rows_i), static_cast<gcta_blas_int>(cols_j));
-
-            gcta_gemm_bf16bf16f32_colmajor(
-                'N', 'N',
-                static_cast<gcta_blas_int>(rows_i), static_cast<gcta_blas_int>(cols),
-                static_cast<gcta_blas_int>(cols_j),
-                1.0f, T_bf16.data(), static_cast<gcta_blas_int>(rows_i),
-                X_bf16.data() + cs, static_cast<gcta_blas_int>(n),
-                1.0f, Y_ptr + rs, ldY);
-            gcta_gemm_bf16bf16f32_colmajor(
-                'T', 'N',
-                static_cast<gcta_blas_int>(cols_j), static_cast<gcta_blas_int>(cols),
-                static_cast<gcta_blas_int>(rows_i),
-                1.0f, T_bf16.data(), static_cast<gcta_blas_int>(rows_i),
-                X_bf16.data() + rs, static_cast<gcta_blas_int>(n),
-                1.0f, Y_ptr + cs, ldY);
+            const float* K_ij = K_ptr + rs + static_cast<size_t>(cs) * ldK;
+            cblas_sgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, kTile, cols, cols_j, 1.0f, K_ij, ldK, X_ptr + cs, ldX, 1.0f, Y_ptr + rs, ldY);
+            cblas_sgemm(CblasColMajor, CblasTrans,   CblasNoTrans, cols_j, cols, kTile, 1.0f, K_ij, ldK, X_ptr + rs, ldX, 1.0f, Y_ptr + cs, ldY);
         }
-
-        // Diagonal tile (j, j): convert upper triangle and mirror in scratch
-        const float* K_jj = K_ptr + cs + static_cast<size_t>(cs) * static_cast<size_t>(ldK);
-        #pragma omp parallel for schedule(guided) if (cols_j >= 256)
-        for (int c = 0; c < cols_j; ++c) {
-            gcta_f32_to_bf16_rne(
-                K_jj + static_cast<size_t>(c) * static_cast<size_t>(ldK),
-                T_bf16.data() + static_cast<size_t>(c) * static_cast<size_t>(cols_j),
-                static_cast<size_t>(c + 1));
-        }
-        detail::mirror_upper_to_lower_bf16(T_bf16.data(), cols_j);
-        gcta_gemm_bf16bf16f32_colmajor(
-            'N', 'N',
-            static_cast<gcta_blas_int>(cols_j), static_cast<gcta_blas_int>(cols),
-            static_cast<gcta_blas_int>(cols_j),
-            1.0f, T_bf16.data(), static_cast<gcta_blas_int>(cols_j),
-            X_bf16.data() + cs, static_cast<gcta_blas_int>(n),
-            1.0f, Y_ptr + cs, ldY);
+        cblas_ssymm(CblasColMajor, CblasLeft, CblasUpper, cols_j, cols, 1.0f,
+                    K_ptr + cs + static_cast<size_t>(cs) * ldK, ldK, X_ptr + cs, ldX, 1.0f, Y_ptr + cs, ldY);
     }
     return Y;
 }
@@ -598,7 +810,7 @@ inline Eigen::MatrixXf chunked_symmetric_matvec_f32(
 
     const std::vector<int> bands = read_tile.compute_row_bands(n, eff_block);
     const int num_bands = static_cast<int>(bands.size()) - 1;
-    auto sweep = read_tile.begin_sweep(bands);
+    const bool has_sweep = static_cast<bool>(read_tile.begin_sweep_fn) && bands.size() > 2;
 
     const bool use_T    = read_tile.has_transposed();
     const bool want_tr  = (trace_K_out != nullptr);
@@ -611,234 +823,117 @@ inline Eigen::MatrixXf chunked_symmetric_matvec_f32(
     const gcta_blas_int ldX = static_cast<gcta_blas_int>(X.outerStride());
     const gcta_blas_int ldY = static_cast<gcta_blas_int>(n);
 
-    AlignedRawBuffer<uint16_t, 64> X_bf16;
-    AlignedRawBuffer<uint16_t, 64> T_bf16;
-    if (use_bf16) {
-        X_bf16.resize(static_cast<size_t>(n) * static_cast<size_t>(cols));
-        detail::convert_colmajor_f32_to_bf16(
-            X_ptr, ldX, X_bf16.data(),
-            static_cast<gcta_blas_int>(n), static_cast<gcta_blas_int>(cols));
-        int max_band_rows = 0;
-        for (int b = 0; b < num_bands; ++b) {
-            max_band_rows = std::max(max_band_rows, bands[b + 1] - bands[b]);
-        }
-        T_bf16.resize(static_cast<size_t>(eff_block) * static_cast<size_t>(std::max(max_band_rows, 1)));
-    }
-
+    int max_band_rows = 1;
     for (int b = 0; b < num_bands; ++b) {
-        if (sweep) sweep->acquire(b);
-        const int rs = bands[b];
-        const int re = bands[b + 1];
-        const int rows_i = re - rs;
+        max_band_rows = std::max(max_band_rows, bands[b + 1] - bands[b]);
+    }
+    const int eff_pad = ((eff_block + 15) / 16) * 16;
+    const int band_pad = ((max_band_rows + 15) / 16) * 16;
+    const size_t max_tile_elems = std::max(
+        static_cast<size_t>(eff_pad) * band_pad,
+        static_cast<size_t>(band_pad) * band_pad);
+    const MatvecStats stats_init = stats ? *stats : MatvecStats{};
 
-        // Strictly off-diagonal column tiles [cs, ce) with ce <= rs
-        for (int cs = 0; cs < rs; cs += eff_block) {
-            const int ce = std::min(cs + eff_block, rs);
-            const int cols_j = ce - cs;
+    for (bool allow_gpu : {gcta_gpu::has_fp16_hmma() && cols >= 128, false}) {
+        SymmTileBackend exec;
+        const int panel_cols = exec.init(
+            use_bf16, n, cols,
+            (allow_gpu || use_bf16) ? max_tile_elems : 0,
+            allow_gpu, /*require_single_panel=*/has_sweep);
+        const bool stage_tiles = exec.is_gpu() || exec.is_16bit();
+        auto sweep = read_tile.begin_sweep(bands);
 
-            if (use_T) {
-                const auto t_u0 = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                auto tile_T = read_tile.read_T(rs, re, cs, ce);  // cols_j x rows_i
-                const gcta_blas_int ldT = static_cast<gcta_blas_int>(tile_T.outerStride());
-                if (want_tr2) {
-                    double off_sq = 0.0;
-                    #pragma omp parallel for reduction(+:off_sq) schedule(static)
-                    for (int c = 0; c < rows_i; ++c)
-                        off_sq += tile_T.col(c).cast<double>().squaredNorm();
-                    tr_K2 += 2.0 * off_sq;
-                }
-                if (use_bf16) {
-                    detail::convert_colmajor_f32_to_bf16(
-                        tile_T.data(), ldT, T_bf16.data(),
-                        static_cast<gcta_blas_int>(cols_j), static_cast<gcta_blas_int>(rows_i));
-                }
-                const auto t_g0 = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                if (stats) {
-                    stats->unpack_s += std::chrono::duration<double>(t_g0 - t_u0).count();
-                }
-                if (use_bf16) {
-                    gcta_gemm_bf16bf16f32_colmajor(
-                        'T', 'N',
-                        static_cast<gcta_blas_int>(rows_i), static_cast<gcta_blas_int>(cols),
-                        static_cast<gcta_blas_int>(cols_j),
-                        1.0f, T_bf16.data(), static_cast<gcta_blas_int>(cols_j),
-                        X_bf16.data() + cs, static_cast<gcta_blas_int>(n),
-                        1.0f, Y_ptr + rs, ldY);
-                    gcta_gemm_bf16bf16f32_colmajor(
-                        'N', 'N',
-                        static_cast<gcta_blas_int>(cols_j), static_cast<gcta_blas_int>(cols),
-                        static_cast<gcta_blas_int>(rows_i),
-                        1.0f, T_bf16.data(), static_cast<gcta_blas_int>(cols_j),
-                        X_bf16.data() + rs, static_cast<gcta_blas_int>(n),
-                        1.0f, Y_ptr + cs, ldY);
-                } else {
-                    cblas_sgemm(CblasColMajor, CblasTrans, CblasNoTrans,
-                                static_cast<gcta_blas_int>(rows_i), static_cast<gcta_blas_int>(cols),
-                                static_cast<gcta_blas_int>(cols_j),
-                                1.0f, tile_T.data(), ldT,
-                                X_ptr + cs, ldX,
-                                1.0f, Y_ptr + rs, ldY);
-                    cblas_sgemm(CblasColMajor, CblasNoTrans, CblasNoTrans,
-                                static_cast<gcta_blas_int>(cols_j), static_cast<gcta_blas_int>(cols),
-                                static_cast<gcta_blas_int>(rows_i),
-                                1.0f, tile_T.data(), ldT,
-                                X_ptr + rs, ldX,
-                                1.0f, Y_ptr + cs, ldY);
-                }
-                if (stats) {
-                    stats->gemm_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_g0).count();
-                    stats->tiles += 1;
-                    stats->gemm_calls += 2;
-                }
-            } else {
-                const auto t_u0 = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                auto tile = read_tile(rs, re, cs, ce);  // rows_i x cols_j
-                const gcta_blas_int ldT = static_cast<gcta_blas_int>(tile.outerStride());
-                if (want_tr2) {
-                    double off_sq = 0.0;
-                    #pragma omp parallel for reduction(+:off_sq) schedule(static)
-                    for (int c = 0; c < cols_j; ++c)
-                        off_sq += tile.col(c).cast<double>().squaredNorm();
-                    tr_K2 += 2.0 * off_sq;
-                }
-                if (use_bf16) {
-                    detail::convert_colmajor_f32_to_bf16(
-                        tile.data(), ldT, T_bf16.data(),
-                        static_cast<gcta_blas_int>(rows_i), static_cast<gcta_blas_int>(cols_j));
-                }
-                const auto t_g0 = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                if (stats) {
-                    stats->unpack_s += std::chrono::duration<double>(t_g0 - t_u0).count();
-                }
-                if (use_bf16) {
-                    gcta_gemm_bf16bf16f32_colmajor(
-                        'N', 'N',
-                        static_cast<gcta_blas_int>(rows_i), static_cast<gcta_blas_int>(cols),
-                        static_cast<gcta_blas_int>(cols_j),
-                        1.0f, T_bf16.data(), static_cast<gcta_blas_int>(rows_i),
-                        X_bf16.data() + cs, static_cast<gcta_blas_int>(n),
-                        1.0f, Y_ptr + rs, ldY);
-                    gcta_gemm_bf16bf16f32_colmajor(
-                        'T', 'N',
-                        static_cast<gcta_blas_int>(cols_j), static_cast<gcta_blas_int>(cols),
-                        static_cast<gcta_blas_int>(rows_i),
-                        1.0f, T_bf16.data(), static_cast<gcta_blas_int>(rows_i),
-                        X_bf16.data() + rs, static_cast<gcta_blas_int>(n),
-                        1.0f, Y_ptr + cs, ldY);
-                } else {
-                    Y.middleRows(rs, rows_i).noalias() += tile * X.middleRows(cs, cols_j);
-                    Y.middleRows(cs, cols_j).noalias() += tile.transpose() * X.middleRows(rs, rows_i);
-                }
-                if (stats) {
-                    stats->gemm_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_g0).count();
-                    stats->tiles += 1;
-                    stats->gemm_calls += 2;
-                }
-            }
-        }
+        bool ok = (panel_cols > 0);
+        for (int c0 = 0; c0 < cols && ok; c0 += panel_cols) {
+            const int cur_cols = std::min(panel_cols, cols - c0);
+            if (!exec.begin_panel(c0, cur_cols, X_ptr, ldX, nullptr, Y_ptr, ldY)) { ok = false; break; }
+            int slot = 0;
+            const bool collect_tr = (c0 == 0);
 
-        // Square diagonal tile [rs, re) x [rs, re)
-        if (use_T) {
-            const auto t_u0 = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            auto tile_T = read_tile.read_T(rs, re, rs, re);  // rows_i x rows_i, UPPER valid
-            const gcta_blas_int ldT = static_cast<gcta_blas_int>(tile_T.outerStride());
-            if (want_tr) {
-                tr_K += tile_T.diagonal().cast<double>().sum();
-            }
-            if (want_tr2) {
-                double upper_incl_diag_sq = 0.0;
-                #pragma omp parallel for reduction(+:upper_incl_diag_sq) schedule(guided)
-                for (int c = 0; c < rows_i; ++c)
-                    upper_incl_diag_sq += tile_T.col(c).head(c + 1).cast<double>().squaredNorm();
-                const double diag_sq = tile_T.diagonal().cast<double>().squaredNorm();
-                tr_K2 += 2.0 * upper_incl_diag_sq - diag_sq;
-            }
-            if (use_bf16) {
-                #pragma omp parallel for schedule(guided) if (rows_i >= 256)
-                for (int c = 0; c < rows_i; ++c) {
-                    gcta_f32_to_bf16_rne(
-                        tile_T.data() + static_cast<size_t>(c) * static_cast<size_t>(ldT),
-                        T_bf16.data() + static_cast<size_t>(c) * static_cast<size_t>(rows_i),
-                        static_cast<size_t>(c + 1));
-                }
-                detail::mirror_upper_to_lower_bf16(T_bf16.data(), rows_i);
-            }
-            const auto t_g0 = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            if (stats) {
-                stats->unpack_s += std::chrono::duration<double>(t_g0 - t_u0).count();
-            }
-            if (use_bf16) {
-                gcta_gemm_bf16bf16f32_colmajor(
-                    'N', 'N',
-                    static_cast<gcta_blas_int>(rows_i), static_cast<gcta_blas_int>(cols),
-                    static_cast<gcta_blas_int>(rows_i),
-                    1.0f, T_bf16.data(), static_cast<gcta_blas_int>(rows_i),
-                    X_bf16.data() + rs, static_cast<gcta_blas_int>(n),
-                    1.0f, Y_ptr + rs, ldY);
-            } else {
-                cblas_ssymm(CblasColMajor, CblasLeft, CblasUpper,
-                            static_cast<gcta_blas_int>(rows_i), static_cast<gcta_blas_int>(cols),
-                            1.0f, tile_T.data(), ldT,
-                            X_ptr + rs, ldX,
-                            1.0f, Y_ptr + rs, ldY);
-            }
-            if (stats) {
-                stats->gemm_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_g0).count();
-                stats->tiles += 1;
-                stats->gemm_calls += 1;
-            }
-        } else {
-            const auto t_u0 = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            auto tile = read_tile(rs, re, rs, re);  // rows_i x rows_i, LOWER valid
-            if (want_tr) {
-                tr_K += tile.diagonal().cast<double>().sum();
-            }
-            if (want_tr2) {
-                double lower_incl_diag_sq = 0.0;
-                #pragma omp parallel for reduction(+:lower_incl_diag_sq) schedule(guided)
-                for (int c = 0; c < rows_i; ++c)
-                    lower_incl_diag_sq += tile.col(c).tail(rows_i - c).cast<double>().squaredNorm();
-                const double diag_sq = tile.diagonal().cast<double>().squaredNorm();
-                tr_K2 += 2.0 * lower_incl_diag_sq - diag_sq;
-            }
-            if (use_bf16) {
-                const gcta_blas_int ldT = static_cast<gcta_blas_int>(tile.outerStride());
-                // Convert lower triangle of tile into upper triangle of T_bf16 (transpose), then mirror
-                #pragma omp parallel for schedule(guided) if (rows_i >= 256)
-                for (int c = 0; c < rows_i; ++c) {
-                    const float* src_col = tile.data() + static_cast<size_t>(c) * static_cast<size_t>(ldT);
-                    for (int r = c; r < rows_i; ++r) {
-                        uint16_t h = 0;
-                        gcta_f32_to_bf16_rne(src_col + r, &h, 1);
-                        T_bf16[c + static_cast<size_t>(r) * static_cast<size_t>(rows_i)] = h;
+            for (int b = 0; b < num_bands && ok; ++b) {
+                if (sweep) sweep->acquire(b);
+                const int rs = bands[b], re = bands[b + 1], rows_i = re - rs;
+
+                for (int cs = 0; cs < rs && ok; cs += eff_block) {
+                    const int ce = std::min(cs + eff_block, rs), cols_j = ce - cs;
+                    const auto t_u0 = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    const auto tile = use_T ? read_tile.read_T(rs, re, cs, ce) : read_tile(rs, re, cs, ce);
+                    const gcta_blas_int ldT_src = static_cast<gcta_blas_int>(tile.outerStride());
+                    const int t_rows = use_T ? cols_j : rows_i;
+                    const int t_cols = use_T ? rows_i : cols_j;
+                    if (collect_tr && want_tr2) {
+                        double off_sq = 0.0;
+                        #pragma omp parallel for reduction(+:off_sq) schedule(static)
+                        for (int c = 0; c < t_cols; ++c) off_sq += tile.col(c).cast<double>().squaredNorm();
+                        tr_K2 += 2.0 * off_sq;
+                    }
+                    const int ldT = stage_tiles ? (((t_rows + 15) / 16) * 16) : static_cast<int>(ldT_src);
+                    const void* direct_ptr = nullptr;
+                    if (stage_tiles) {
+                        slot ^= 1;
+                        void* host_t = exec.acquire_slot(slot);
+                        if (!host_t) { ok = false; break; }
+                        exec.copy_offdiag(host_t, ldT, tile.data(), ldT_src, t_rows, t_cols);
+                    } else {
+                        direct_ptr = tile.data();
+                    }
+                    const auto t_g0 = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    if (stats) stats->unpack_s += std::chrono::duration<double>(t_g0 - t_u0).count();
+                    if (!exec.submit_offdiag(slot, t_rows, t_cols, ldT, rs, cs, use_T, direct_ptr)) ok = false;
+                    if (stats) {
+                        stats->gemm_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_g0).count();
+                        stats->tiles += 1;
+                        stats->gemm_calls += 2;
                     }
                 }
-                detail::mirror_upper_to_lower_bf16(T_bf16.data(), rows_i);
-            }
-            const auto t_g0 = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            if (stats) {
-                stats->unpack_s += std::chrono::duration<double>(t_g0 - t_u0).count();
-            }
-            if (use_bf16) {
-                gcta_gemm_bf16bf16f32_colmajor(
-                    'N', 'N',
-                    static_cast<gcta_blas_int>(rows_i), static_cast<gcta_blas_int>(cols),
-                    static_cast<gcta_blas_int>(rows_i),
-                    1.0f, T_bf16.data(), static_cast<gcta_blas_int>(rows_i),
-                    X_bf16.data() + rs, static_cast<gcta_blas_int>(n),
-                    1.0f, Y_ptr + rs, ldY);
-            } else {
-                Y.middleRows(rs, rows_i).noalias() +=
-                    tile.selfadjointView<Eigen::Lower>() * X.middleRows(rs, rows_i);
-            }
-            if (stats) {
-                stats->gemm_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_g0).count();
-                stats->tiles += 1;
-                stats->gemm_calls += 1;
-            }
-        }
+                if (!ok) { if (sweep) sweep->release(b); break; }
 
-        if (sweep) sweep->release(b);
+                const auto t_u0 = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                const auto tile_d = use_T ? read_tile.read_T(rs, re, rs, re) : read_tile(rs, re, rs, re);
+                const gcta_blas_int ldD_src = static_cast<gcta_blas_int>(tile_d.outerStride());
+                if (collect_tr && want_tr) tr_K += tile_d.diagonal().cast<double>().sum();
+                if (collect_tr && want_tr2) {
+                    double tri_sq = 0.0;
+                    #pragma omp parallel for reduction(+:tri_sq) schedule(guided)
+                    for (int c = 0; c < rows_i; ++c) {
+                        tri_sq += use_T ? tile_d.col(c).head(c + 1).cast<double>().squaredNorm()
+                                        : tile_d.col(c).tail(rows_i - c).cast<double>().squaredNorm();
+                    }
+                    tr_K2 += 2.0 * tri_sq - tile_d.diagonal().cast<double>().squaredNorm();
+                }
+                const int ldD = stage_tiles ? (((rows_i + 15) / 16) * 16) : static_cast<int>(ldD_src);
+                const void* direct_ptr = nullptr;
+                if (stage_tiles) {
+                    slot ^= 1;
+                    void* host_d = exec.acquire_slot(slot);
+                    if (!host_d) { if (sweep) sweep->release(b); ok = false; break; }
+                    exec.unpack_diag(host_d, ldD, tile_d.data(), ldD_src, rows_i, use_T);
+                } else {
+                    direct_ptr = tile_d.data();
+                }
+                const auto t_g0 = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                if (stats) stats->unpack_s += std::chrono::duration<double>(t_g0 - t_u0).count();
+                if (!exec.submit_diag(slot, rows_i, ldD, rs, stage_tiles ? 'F' : (use_T ? 'U' : 'L'), direct_ptr)) {
+                    ok = false;
+                }
+                if (stats) {
+                    stats->gemm_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_g0).count();
+                    stats->tiles += 1;
+                    stats->gemm_calls += 1;
+                }
+                if (sweep) sweep->release(b);
+            }
+            if (ok && !exec.finish_panel(c0, cur_cols, Y_ptr, ldY)) ok = false;
+        }
+        if (ok) {
+            if (trace_K_out)  *trace_K_out  = tr_K;
+            if (trace_K2_out) *trace_K2_out = tr_K2;
+            return Y;
+        }
+        tr_K = tr_K2 = 0.0;
+        if (stats) *stats = stats_init;
+        detail::parallel_zero_matrix(Y);
+        if (!allow_gpu) break;
     }
 
     if (trace_K_out)  *trace_K_out  = tr_K;

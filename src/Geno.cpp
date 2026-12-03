@@ -876,6 +876,13 @@ void Geno::decodeBedI8KMajor(uintptr_t *buf, const int *markerIdx, int K, int n_
                             static_cast<std::size_t>(m_len));
             }
         }
+        const int K_pad16 = (K + 15) & ~15;
+        if (K_pad16 > K && K_pad16 <= ldK) {
+            const size_t pad_bytes = static_cast<size_t>(K_pad16 - K);
+            for (int ds = 0; ds < s_len; ++ds) {
+                std::memset(kmajor + static_cast<std::size_t>(i0 + ds) * ldK + K, 0, pad_bytes);
+            }
+        }
         for (int ds = 0; ds < s_len; ++ds) {
             r_raw[i0 + ds] = r_acc[ds];
         }

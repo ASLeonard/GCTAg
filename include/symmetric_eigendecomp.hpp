@@ -37,6 +37,7 @@
 #include <omp.h>
 
 #include "cpu.h"
+#include "gpu_cublaslt.hpp"
 #include "mem.hpp"
 
 namespace gcta_eigh {
@@ -113,10 +114,12 @@ inline void fill_standard_normal(Eigen::Ref<Eigen::MatrixXf> matrix) {
     fill_standard_normal_impl<float>(matrix);
 }
 
-// Parallel standard-normal fill directly into column-major BF16 storage (uint16_t)
+// Parallel standard-normal fill directly into column-major 16-bit storage (uint16_t)
 // using a tiny L1-resident float32 chunk buffer, avoiding a full float32 omega matrix.
+// Encodes IEEE FP16 when CUDA FP16 Tensor Cores are active, else BF16.
 inline void fill_standard_normal_bf16(uint16_t* dst, int rows, int cols) {
     if (rows <= 0 || cols <= 0 || dst == nullptr) return;
+    const bool use_fp16 = gcta_gpu::has_fp16_hmma();
     const int num_threads = std::min(omp_get_max_threads(), cols);
     std::vector<std::uint32_t> thread_seeds(num_threads);
     for (int t = 0; t < num_threads; ++t) {
@@ -139,7 +142,11 @@ inline void fill_standard_normal_bf16(uint16_t* dst, int rows, int cols) {
                 for (int i = 0; i < cnt; ++i) {
                     fbuf[i] = static_cast<float>(normal(local_rng));
                 }
-                gcta_f32_to_bf16_rne(fbuf, col_dst + r0, static_cast<size_t>(cnt));
+                if (use_fp16) {
+                    gcta_f32_to_fp16_rne(fbuf, col_dst + r0, static_cast<size_t>(cnt));
+                } else {
+                    gcta_f32_to_bf16_rne(fbuf, col_dst + r0, static_cast<size_t>(cnt));
+                }
             }
         }
     }
@@ -658,8 +665,9 @@ power_iterate_rr_pair(
     Eigen::MatrixXf qr_Gf;
     CholeskyQrStats qr_stats;
     constexpr bool has_prec = supports_precision_flag<MatVecApply, Mat>();
-    constexpr bool bf16_default =
-        std::is_same_v<Scalar, float> && has_prec && (GCTA_HAS_AOCL_BF16_GEMM != 0);
+    const bool bf16_default =
+        std::is_same_v<Scalar, float> && has_prec &&
+        ((GCTA_HAS_AOCL_BF16_GEMM != 0) || gcta_gpu::has_fp16_hmma());
     const int power_qr_passes = (opts.qr_power_passes > 0)
         ? opts.qr_power_passes
         : (bf16_default ? 1 : 2);
@@ -709,7 +717,9 @@ power_iterate_rr_pair(
 
             for (int pi = 1; pi < power_iter; ++pi) {
                 const auto t_mvi = prof ? Clock::now() : Clock::time_point{};
-                AY = invoke_apply(apply, Y, /*exact_fp32=*/false);
+                // Unnormalized Chebyshev polynomials T_m(K)Q can exceed FP16 max finite (65504);
+                // keep pi >= 1 in FP32 when CUDA FP16 HMMA is active.
+                AY = invoke_apply(apply, Y, /*exact_fp32=*/gcta_gpu::has_fp16_hmma());
                 if (prof) prof->power_matvec_s += std::chrono::duration<double>(Clock::now() - t_mvi).count();
                 const float* const ayp = AY.data();
                 const float* const yp = Y.data();
@@ -811,13 +821,22 @@ inline std::pair<Eigen::MatrixXf, Eigen::MatrixXf> bf16_rsvd_rr_pair(
 {
     using Clock = std::chrono::steady_clock;
 
+    const bool use_fp16_buf = gcta_gpu::has_fp16_hmma();
+    auto f32_to_16 = [use_fp16_buf](const float* src_p, uint16_t* dst_p, size_t cnt) noexcept {
+        if (use_fp16_buf) {
+            gcta_f32_to_fp16_rne(src_p, dst_p, cnt);
+        } else {
+            gcta_f32_to_bf16_rne(src_p, dst_p, cnt);
+        }
+    };
+
     AlignedRawBuffer<uint16_t, 64> X_bf16(static_cast<size_t>(n) * static_cast<size_t>(k_ext));
     const auto t_fill0 = prof ? Clock::now() : Clock::time_point{};
     if (warm_start && warm_start->rows() == n && warm_start->cols() > 0) {
         const int k_copy = std::min(static_cast<int>(warm_start->cols()), k_ext);
         #pragma omp parallel for schedule(static) if (static_cast<size_t>(n) * static_cast<size_t>(k_copy) >= 32768)
         for (int j = 0; j < k_copy; ++j) {
-            gcta_f32_to_bf16_rne(
+            f32_to_16(
                 warm_start->col(j).data(),
                 X_bf16.data() + static_cast<size_t>(j) * static_cast<size_t>(n),
                 static_cast<size_t>(n));
@@ -838,7 +857,10 @@ inline std::pair<Eigen::MatrixXf, Eigen::MatrixXf> bf16_rsvd_rr_pair(
 
     Eigen::MatrixXf Y(n, k_ext);
     const auto t_sm0 = prof ? Clock::now() : Clock::time_point{};
-    apply_bf16_inplace(X_bf16.data(), Y);
+    {
+        gcta_cpu_detail::ScopedPrepacked16IsFp16 fp16_guard(use_fp16_buf);
+        apply_bf16_inplace(X_bf16.data(), Y);
+    }
     if (prof) {
         prof->sketch_matvec_s += std::chrono::duration<double>(Clock::now() - t_sm0).count();
     }
@@ -867,14 +889,17 @@ inline std::pair<Eigen::MatrixXf, Eigen::MatrixXf> bf16_rsvd_rr_pair(
                 const int nt = omp_get_num_threads();
                 const size_t lo = (total * static_cast<size_t>(tid)) / static_cast<size_t>(nt);
                 const size_t hi = (total * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nt);
-                if (hi > lo) gcta_f32_to_bf16_rne(src + lo, dst + lo, hi - lo);
+                if (hi > lo) f32_to_16(src + lo, dst + lo, hi - lo);
             }
         }
         if (prof) prof->power_qr_s += std::chrono::duration<double>(Clock::now() - t_qr0).count();
 
         Eigen::MatrixXf AY(n, k_ext);
         const auto t_pm0 = prof ? Clock::now() : Clock::time_point{};
-        apply_bf16_inplace(X_bf16.data(), AY);
+        {
+            gcta_cpu_detail::ScopedPrepacked16IsFp16 fp16_guard(use_fp16_buf);
+            apply_bf16_inplace(X_bf16.data(), AY);
+        }
         if (prof) prof->power_matvec_s += std::chrono::duration<double>(Clock::now() - t_pm0).count();
 
         std::vector<double> rq(static_cast<size_t>(k_ext), 0.0);
@@ -904,21 +929,32 @@ inline std::pair<Eigen::MatrixXf, Eigen::MatrixXf> bf16_rsvd_rr_pair(
         }
         AY.resize(n, k_ext);
         for (int pi = 1; pi < power_iter; ++pi) {
-            {
-                const float* const src = Y.data();
-                uint16_t* const dst = X_bf16.data();
-                #pragma omp parallel if (total >= 32768)
+            if (use_fp16_buf) {
+                // Unnormalized Chebyshev iterates can exceed FP16 max finite (65504);
+                // keep pi >= 1 in FP32 when CUDA FP16 HMMA is active.
+                const auto t_pmi = prof ? Clock::now() : Clock::time_point{};
+                AY = apply_fp32(Y);
+                if (prof) prof->power_matvec_s += std::chrono::duration<double>(Clock::now() - t_pmi).count();
+            } else {
                 {
-                    const int tid = omp_get_thread_num();
-                    const int nt = omp_get_num_threads();
-                    const size_t lo = (total * static_cast<size_t>(tid)) / static_cast<size_t>(nt);
-                    const size_t hi = (total * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nt);
-                    if (hi > lo) gcta_f32_to_bf16_rne(src + lo, dst + lo, hi - lo);
+                    const float* const src = Y.data();
+                    uint16_t* const dst = X_bf16.data();
+                    #pragma omp parallel if (total >= 32768)
+                    {
+                        const int tid = omp_get_thread_num();
+                        const int nt = omp_get_num_threads();
+                        const size_t lo = (total * static_cast<size_t>(tid)) / static_cast<size_t>(nt);
+                        const size_t hi = (total * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nt);
+                        if (hi > lo) f32_to_16(src + lo, dst + lo, hi - lo);
+                    }
                 }
+                const auto t_pmi = prof ? Clock::now() : Clock::time_point{};
+                {
+                    gcta_cpu_detail::ScopedPrepacked16IsFp16 fp16_guard(false);
+                    apply_bf16_inplace(X_bf16.data(), AY);
+                }
+                if (prof) prof->power_matvec_s += std::chrono::duration<double>(Clock::now() - t_pmi).count();
             }
-            const auto t_pmi = prof ? Clock::now() : Clock::time_point{};
-            apply_bf16_inplace(X_bf16.data(), AY);
-            if (prof) prof->power_matvec_s += std::chrono::duration<double>(Clock::now() - t_pmi).count();
             const float* const ayp = AY.data();
             const float* const yp = Y.data();
             float* const tpp = T_prev.data();
@@ -950,14 +986,17 @@ inline std::pair<Eigen::MatrixXf, Eigen::MatrixXf> bf16_rsvd_rr_pair(
                     const int nt = omp_get_num_threads();
                     const size_t lo = (total * static_cast<size_t>(tid)) / static_cast<size_t>(nt);
                     const size_t hi = (total * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nt);
-                    if (hi > lo) gcta_f32_to_bf16_rne(src + lo, dst + lo, hi - lo);
+                    if (hi > lo) f32_to_16(src + lo, dst + lo, hi - lo);
                 }
             }
             if (prof) {
                 prof->power_qr_s += std::chrono::duration<double>(Clock::now() - t_qr0).count();
             }
             const auto t_pm0 = prof ? Clock::now() : Clock::time_point{};
-            apply_bf16_inplace(X_bf16.data(), Y);
+            {
+                gcta_cpu_detail::ScopedPrepacked16IsFp16 fp16_guard(use_fp16_buf);
+                apply_bf16_inplace(X_bf16.data(), Y);
+            }
             if (prof) {
                 prof->power_matvec_s += std::chrono::duration<double>(Clock::now() - t_pm0).count();
             }
@@ -1307,11 +1346,11 @@ EighResultT<Scalar> expand_symmetric_eigh(
     Y = detail::invoke_apply(apply, Y, /*exact_fp32=*/false);
     const Vec Kz = Y.col(m);
     {
-        constexpr bool bf16_sketch =
+        const bool bf16_sketch =
             std::is_same_v<Scalar, float> &&
             detail::supports_precision_flag<MatVecApply, Mat>() &&
-            (GCTA_HAS_AOCL_BF16_GEMM != 0);
-        constexpr double ritz_tol =
+            ((GCTA_HAS_AOCL_BF16_GEMM != 0) || gcta_gpu::has_fp16_hmma());
+        const double ritz_tol =
             std::is_same_v<Scalar, float> ? (bf16_sketch ? 2e-2 : 5e-3) : 1e-8;
         const Eigen::VectorXd expect = theta0.cwiseProduct(g);
         const double scale = expect.norm();

@@ -134,6 +134,60 @@ void add_global_options(CLI::App* app, GlobalOptions& global) {
            [&global]() { global.verbose = true; },
            "Report peak memory usage at exit (Linux)")
         ->group("General");
+
+    app->add_flag_callback(
+           "--gpu",
+           [&global]() {
+               if (global.gpu_mode.has_value() && *global.gpu_mode == GpuCliMode::Off) {
+                   throw CLI::ValidationError("--gpu", "Conflicting --gpu and --no-gpu specified.");
+               }
+               global.gpu_mode = GpuCliMode::On;
+           },
+           "Require CUDA/cuBLASLt GPU acceleration (default: auto-detect when built with CUDA)")
+        ->group("General");
+
+    app->add_flag_callback(
+           "--no-gpu",
+           [&global]() {
+               if (global.gpu_mode.has_value() && *global.gpu_mode == GpuCliMode::On) {
+                   throw CLI::ValidationError("--no-gpu", "Conflicting --gpu and --no-gpu specified.");
+               }
+               global.gpu_mode = GpuCliMode::Off;
+           },
+           "Disable GPU acceleration and use CPU BLAS only")
+        ->group("General");
+
+    app->add_option_function<int>(
+           "--gpu-device",
+           [&global](const int& val) {
+               if (global.gpu_device.has_value() && *global.gpu_device != val) {
+                   throw CLI::ValidationError("--gpu-device",
+                                              "Conflicting --gpu-device values specified (" +
+                                                  std::to_string(*global.gpu_device) + " vs " + std::to_string(val) +
+                                                  ").");
+               }
+               global.gpu_device = val;
+           },
+           "CUDA device index to use (default: 0)")
+        ->check(CLI::NonNegativeNumber)
+        ->group("General");
+
+    app->add_option_function<double>(
+           "--gpu-vram-gb",
+           [&global](const double& val) {
+               if (!std::isfinite(val) || val <= 0.0) {
+                   throw CLI::ValidationError("--gpu-vram-gb",
+                                              "must be a finite positive number (GiB).");
+               }
+               if (global.gpu_vram_gb.has_value() && *global.gpu_vram_gb != val) {
+                   throw CLI::ValidationError("--gpu-vram-gb",
+                                              "Conflicting --gpu-vram-gb values specified.");
+               }
+               global.gpu_vram_gb = val;
+           },
+           "Cap usable GPU VRAM in GiB (default: auto from cudaMemGetInfo)")
+        ->check(CLI::PositiveNumber)
+        ->group("General");
 }
 
 bool has_geno_source(const GenoInputOptions& g) {
@@ -659,6 +713,14 @@ std::string format_version_string() {
 #ifdef GCTA_BLAS_VERSION_STR
     oss << " (" << GCTA_BLAS_VERSION_STR << ")";
 #endif
+#endif
+#ifdef GCTA_USE_CUDA
+    oss << "\nCUDA / cuBLASLt: ON";
+#ifdef GCTA_CUDA_VERSION_STR
+    oss << " (" << GCTA_CUDA_VERSION_STR << ")";
+#endif
+#else
+    oss << "\nCUDA / cuBLASLt: OFF";
 #endif
     return oss.str();
 }
@@ -1250,6 +1312,15 @@ int parse_cli(int argc, char** argv, ParsedCli& out) {
             }
         }
         return rc != 0 ? rc : 1;
+    }
+
+    if (out.global.gpu_mode.has_value() && *out.global.gpu_mode == GpuCliMode::Off) {
+        if (out.global.gpu_device.has_value()) {
+            std::cerr << "Warning: --gpu-device ignored because --no-gpu was specified.\n";
+        }
+        if (out.global.gpu_vram_gb.has_value()) {
+            std::cerr << "Warning: --gpu-vram-gb ignored because --no-gpu was specified.\n";
+        }
     }
 
     return 0;

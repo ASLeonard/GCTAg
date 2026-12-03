@@ -280,6 +280,8 @@ set(Boost_DIR "" CACHE PATH "Boost CMake config dir (BoostConfig.cmake). If set,
 option(GCTA_UNITY_BUILD "Enable unity builds for faster compilation" ON)
 option(GCTA_ENABLE_IPO "Enable IPO/LTO in Release builds" ON)
 option(BGEN_SUPPORT "Enable BGEN file format support (requires SQLite)" OFF)
+option(GCTA_USE_CUDA "Enable NVIDIA CUDA / cuBLASLt Tensor Core acceleration" OFF)
+set(CUDA_TOOLKIT_ROOT_DIR "" CACHE PATH "Optional CUDA Toolkit root directory")
 set(USE_JEMALLOC "" CACHE STRING
     "Path to libjemalloc.so / libamdalloc.so (or ON/amdalloc with AOCC to auto-select bundled libamdalloc.so). Links with thp:never to avoid Linux THP over-allocation on large triangular allocations.")
 
@@ -445,6 +447,24 @@ if(APPLE AND NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
 endif()
 
 find_package(OpenMP REQUIRED COMPONENTS CXX)
+
+set(GCTA_CUDA_LIBS "")
+set(GCTA_CUDA_INCLUDE_DIRS "")
+set(GCTA_CUDA_DEFINES "")
+if(GCTA_USE_CUDA)
+    if(CUDA_TOOLKIT_ROOT_DIR AND NOT CUDAToolkit_ROOT)
+        set(CUDAToolkit_ROOT "${CUDA_TOOLKIT_ROOT_DIR}")
+    endif()
+    find_package(CUDAToolkit REQUIRED)
+    list(APPEND GCTA_CUDA_LIBS CUDA::cublasLt CUDA::cudart)
+    list(APPEND GCTA_CUDA_INCLUDE_DIRS ${CUDAToolkit_INCLUDE_DIRS})
+    list(APPEND GCTA_CUDA_DEFINES GCTA_USE_CUDA GCTA_CUDA_VERSION_STR="${CUDAToolkit_VERSION}")
+    if(LINUX AND CUDAToolkit_LIBRARY_DIR)
+        gcta_add_rpath("${CUDAToolkit_LIBRARY_DIR}")
+        add_link_options("LINKER:-rpath-link,${CUDAToolkit_LIBRARY_DIR}")
+    endif()
+    message(STATUS "CUDA / cuBLASLt:     ${CUDAToolkit_VERSION} (${CUDAToolkit_LIBRARY_DIR})")
+endif()
 
 set(GCTA_BLAS_LIBS "")
 set(GCTA_BLAS_INCLUDE_DIRS "")
@@ -665,6 +685,7 @@ target_sources(GCTAg PRIVATE
         src/OptionIO.cpp
         src/Pheno.cpp
         src/StatLib.cpp
+        src/gpu_cublaslt.cpp
         src/mem.cpp
         src/utils.cpp
         # main/ legacy module
@@ -697,6 +718,7 @@ target_include_directories(GCTAg PRIVATE
     ${CMAKE_SOURCE_DIR}
     include
     ${GCTA_BLAS_INCLUDE_DIRS}
+    ${GCTA_CUDA_INCLUDE_DIRS}
     third_party/plink-ng/2.0/include
     third_party/plink-ng/2.0/simde)
 
@@ -729,9 +751,11 @@ set_source_files_properties(src/Cli.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 # (or get attributes/macros from) other sources.
 set_source_files_properties(src/bed_simd.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 set_source_files_properties(src/pgen_hardcall.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+set_source_files_properties(src/gpu_cublaslt.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
 target_compile_definitions(GCTAg PRIVATE
     ${GCTA_BLAS_DEFINES}
+    ${GCTA_CUDA_DEFINES}
     GCTA_BLAS_BACKEND_STR="${GCTA_BLAS_PROVIDER}"
     GCTA_BLAS_VERSION_STR="${GCTA_BLAS_VERSION}"
     GCTA_TARGET_ARCH_STR="${_gcta_arch_desc}"
@@ -799,23 +823,25 @@ target_link_libraries(GCTAg PRIVATE
     $<$<BOOL:${BGEN_SUPPORT}>:sqlite3>
     Pgenlib
     Threads::Threads
-    ${GCTA_BLAS_LIBS})
+    ${GCTA_BLAS_LIBS}
+    ${GCTA_CUDA_LIBS})
 
-# ── Native BED kernel tests / microbenchmark (opt-in, never part of GCTAg) ──
+# ── Native BED / GPU kernel tests / microbenchmark (opt-in, never part of GCTAg) ──
 option(GCTA_BUILD_BED_TESTS "Build native PLINK1 .bed kernel tests and microbenchmark" OFF)
+set(_extra_test_targets "")
 if(GCTA_BUILD_BED_TESTS)
     # AVX-512 kernel logic validated through a portable intrinsic emulator
     # (runs on any host, e.g. Apple Silicon) against the scalar reference.
     add_executable(test_bed_simd_emu tests/test_bed_simd_emu.cpp src/bed_simd.cpp)
     target_include_directories(test_bed_simd_emu PRIVATE include)
-    set(_bed_test_targets test_bed_simd_emu bench_bed_simd)
+    list(APPEND _extra_test_targets test_bed_simd_emu bench_bed_simd)
     # Bit-for-bit comparison against the PLINK2 PgenReader BED pipeline.
     if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_bed_vs_pgen.cpp")
         add_executable(test_bed_vs_pgen tests/test_bed_vs_pgen.cpp src/bed_simd.cpp)
         target_include_directories(test_bed_vs_pgen PRIVATE include ${CMAKE_SOURCE_DIR}
             third_party/plink-ng/2.0/include third_party/plink-ng/2.0/simde)
         target_link_libraries(test_bed_vs_pgen PRIVATE Pgenlib)
-        list(APPEND _bed_test_targets test_bed_vs_pgen)
+        list(APPEND _extra_test_targets test_bed_vs_pgen)
     endif()
     add_executable(bench_bed_simd tests/bench_bed_simd.cpp src/bed_simd.cpp)
     target_include_directories(bench_bed_simd PRIVATE include ${CMAKE_SOURCE_DIR}
@@ -826,21 +852,37 @@ if(GCTA_BUILD_BED_TESTS)
         target_include_directories(test_pgen_hardcall PRIVATE include ${CMAKE_SOURCE_DIR}
             third_party/plink-ng/2.0/include third_party/plink-ng/2.0/simde)
         target_link_libraries(test_pgen_hardcall PRIVATE Pgenlib OpenMP::OpenMP_CXX Threads::Threads)
-        list(APPEND _bed_test_targets test_pgen_hardcall)
+        list(APPEND _extra_test_targets test_pgen_hardcall)
     endif()
     if(EXISTS "${CMAKE_SOURCE_DIR}/tests/bench_pgen_vs_bed.cpp")
         add_executable(bench_pgen_vs_bed tests/bench_pgen_vs_bed.cpp src/pgen_hardcall.cpp src/bed_simd.cpp)
         target_include_directories(bench_pgen_vs_bed PRIVATE include ${CMAKE_SOURCE_DIR}
             third_party/plink-ng/2.0/include third_party/plink-ng/2.0/simde)
         target_link_libraries(bench_pgen_vs_bed PRIVATE Pgenlib OpenMP::OpenMP_CXX Threads::Threads)
-        list(APPEND _bed_test_targets bench_pgen_vs_bed)
+        list(APPEND _extra_test_targets bench_pgen_vs_bed)
     endif()
-    foreach(_t IN LISTS _bed_test_targets)
-        foreach(_arch_flag IN LISTS _gcta_arch_flags)
-            target_compile_options(${_t} PRIVATE $<$<CONFIG:Release>:${_arch_flag}>)
-        endforeach()
-    endforeach()
 endif()
+if(GCTA_BUILD_BED_TESTS OR GCTA_USE_CUDA)
+    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_gpu_cublaslt.cpp")
+        add_executable(test_gpu_cublaslt tests/test_gpu_cublaslt.cpp src/gpu_cublaslt.cpp src/Logger.cpp)
+        target_include_directories(test_gpu_cublaslt PRIVATE include ${CMAKE_SOURCE_DIR}
+            ${GCTA_BLAS_INCLUDE_DIRS} ${GCTA_CUDA_INCLUDE_DIRS})
+        target_compile_definitions(test_gpu_cublaslt PRIVATE
+            ${GCTA_BLAS_DEFINES}
+            ${GCTA_CUDA_DEFINES})
+        target_link_libraries(test_gpu_cublaslt PRIVATE
+            Eigen3::Eigen Boost::headers OpenMP::OpenMP_CXX Threads::Threads
+            ${GCTA_BLAS_LIBS} ${GCTA_CUDA_LIBS})
+        target_link_options(test_gpu_cublaslt PRIVATE
+            $<$<BOOL:${LINUX}>:LINKER:--disable-new-dtags>)
+        list(APPEND _extra_test_targets test_gpu_cublaslt)
+    endif()
+endif()
+foreach(_t IN LISTS _extra_test_targets)
+    foreach(_arch_flag IN LISTS _gcta_arch_flags)
+        target_compile_options(${_t} PRIVATE $<$<CONFIG:Release>:${_arch_flag}>)
+    endforeach()
+endforeach()
 
 # Remove any duplicate entries added by compiler probes, BLAS detection, and
 # toolchain logic (e.g. BLAS lib dir may match OpenMP dir on some installs).
@@ -896,6 +938,11 @@ message(STATUS "  IPO/LTO:           ${GCTA_IPO_ENABLED}")
 message(STATUS "  Install prefix:    ${CMAKE_INSTALL_PREFIX}")
 message(STATUS "  OpenMP:            ${OpenMP_CXX_VERSION}")
 message(STATUS "  BGEN support:      ${BGEN_SUPPORT}")
+if(GCTA_USE_CUDA)
+    message(STATUS "  CUDA / cuBLASLt:   ON (${CUDAToolkit_VERSION})")
+else()
+    message(STATUS "  CUDA / cuBLASLt:   OFF (CPU only)")
+endif()
 if(GCTA_USE_JEMALLOC)
     message(STATUS "  jemalloc:          ${GCTA_JEMALLOC_LIB} (thp:never)")
 else()

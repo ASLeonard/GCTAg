@@ -23,6 +23,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -41,6 +42,7 @@
 #include "ModeTypes.hpp"
 #include "main/StatFunc.h"
 #include "cpu.h"
+#include "gpu_cublaslt.hpp"
 #include "mem.hpp"
 
 // ---------------------------------------------------------------------------
@@ -397,6 +399,7 @@ struct QuantizedWoodburyUk {
     double delta_quant = 0.0;
     double delta_quant_2s = 0.0;
     std::vector<QuantizedWoodburyTile> tiles;
+    std::shared_ptr<gcta_gpu::WoodburyGpuCache> gpu_cache;
 
     size_t total_q_bytes() const {
         size_t total = 0;
@@ -2457,6 +2460,51 @@ inline QuantizedWoodburyUk build_quantized_woodbury_uk_from_nxk(
     return std::min(bs, sub_u * 64);
 }
 
+inline void zero_pad_geno_i8_tail(int8_t* G, int ldG, int n, int cols) noexcept
+{
+    if (G == nullptr || cols <= 0 || n <= 0) return;
+    const int n_pad16 = (n + 15) & ~15;
+    if (n_pad16 <= n || ldG < n_pad16) return;
+    const size_t tail = static_cast<size_t>(n_pad16 - n);
+    #pragma omp parallel for schedule(static) if (cols >= 64)
+    for (int c = 0; c < cols; ++c) {
+        std::memset(G + static_cast<size_t>(c) * static_cast<size_t>(ldG) + n, 0, tail);
+    }
+}
+
+inline int woodbury_ldp(int rows) noexcept
+{
+    int ld = ((rows + 15) / 16) * 16;
+    if ((static_cast<size_t>(ld) * sizeof(int32_t)) % 4096 == 0) ld += 16;
+    return std::max(rows, ld);
+}
+
+inline int woodbury_gpu_tile_cols(
+    int total_cols, int ldG, size_t max_ldp, size_t p_mult,
+    size_t q_vram, int cap_cols, int override_cols = 0,
+    size_t overflow_q_vram = 0) noexcept
+{
+    if (total_cols <= 0 || cap_cols <= 0) return 0;
+    if (override_cols > 0) return std::min(total_cols, override_cols);
+    const size_t usable = gcta_gpu::usable_vram_bytes();
+    const size_t reserved_vram = q_vram + overflow_q_vram;
+    if (usable <= reserved_vram) return 0;
+    const size_t work_vram = (usable - reserved_vram) / 2ULL;
+    const size_t per_col = static_cast<size_t>(ldG) + p_mult * max_ldp * sizeof(int32_t);
+    if (per_col == 0) return std::min(total_cols, cap_cols);
+    const size_t raw_fit = work_vram / per_col;
+    if (raw_fit == 0) return 0;
+    if (raw_fit < 64ULL) {
+        return std::min({total_cols, cap_cols, static_cast<int>(raw_fit)});
+    }
+    const size_t fit_cols = (raw_fit / 64ULL) * 64ULL;
+    if (cap_cols < 64) {
+        return std::min(total_cols, cap_cols);
+    }
+    const int max_c = std::clamp(static_cast<int>(std::min<size_t>(fit_cols, static_cast<size_t>(cap_cols))), 64, cap_cols);
+    return balanced_snp_tile_cols(total_cols, max_c);
+}
+
 inline void woodbury_xvx_diag_block_fast_i8(
     const WoodburyMLMACache& wb,
     const QuantizedWoodburyUk& q_uk,
@@ -2529,6 +2577,224 @@ inline void woodbury_xvx_diag_block_fast_i8(
         1;
     #endif
 
+    int max_qr_all = 0;
+    int max_ldP_all = 64;
+    for (const auto& t : q_uk.tiles) {
+        max_qr_all = std::max(max_qr_all, t.q_rows);
+        max_ldP_all = std::max(max_ldP_all, woodbury_ldp(t.q_rows));
+    }
+    if (block_has_miss) {
+        const size_t max_miss_stride = ((static_cast<size_t>(max_qr_all) + 15) / 16) * 16;
+        const size_t need_miss = static_cast<size_t>(max_threads) * max_miss_stride;
+        if (miss_buf.size() < need_miss) {
+            miss_buf.resize(need_miss);
+        }
+    }
+
+    auto reduce_tile = [&](size_t ti, const int32_t* p_tile_ptr, int ldP, int j0, int cols) {
+        const auto& tile = q_uk.tiles[ti];
+        const bool is_last_tile = (ti + 1 == num_tiles);
+        const int qr = tile.q_rows;
+        const int rc = tile.r_count;
+        const int q_ld = (tile.q_ld > 0) ? tile.q_ld : qr;
+        const int8_t* const q_base = tile.Q.get();
+        const double* const ahi = tile.alpha_hi.data();
+        const double* const alo = tile.is_2slice ? tile.alpha_lo.data() : nullptr;
+        const double* const usq = tile.u_sum_q.data();
+        const size_t miss_stride = ((static_cast<size_t>(qr) + 15) / 16) * 16;
+
+        const auto t_red0 = prof ? Clock::now() : Clock::time_point{};
+        if (!block_has_miss) {
+            if (tile.is_2slice) {
+                #pragma omp parallel for schedule(static)
+                for (int c = 0; c < cols; ++c) {
+                    const int j = j0 + c;
+                    if (!valid_v[j]) {
+                        if (is_last_tile) xvx_diag[j] = 0.0f;
+                        continue;
+                    }
+                    const int32_t* const p_hi = p_tile_ptr + static_cast<size_t>(c) * static_cast<size_t>(ldP);
+                    const int32_t* const p_lo = p_hi + rc;
+                    const double mu_j = static_cast<double>(mu_v[j]);
+                    double tile_norm_sq = 0.0;
+                    #pragma omp simd reduction(+:tile_norm_sq)
+                    for (int rl = 0; rl < rc; ++rl) {
+                        const double val = ahi[rl] * static_cast<double>(p_hi[rl])
+                                         + alo[rl] * static_cast<double>(p_lo[rl])
+                                         - mu_j * usq[rl];
+                        tile_norm_sq += val * val;
+                    }
+                    const double acc_sq = ukx_norm_sq[j] + tile_norm_sq;
+                    ukx_norm_sq[j] = acc_sq;
+                    if (tile.is_2slice && ukx_norm_sq_hi_out != nullptr) {
+                        (*ukx_norm_sq_hi_out)[j] = acc_sq;
+                    }
+                    if (is_last_tile) {
+                        const double val = (debias_scale * static_cast<double>(x_norm_v[j]) - acc_sq) / sig2e;
+                        xvx_diag[j] = std::max(0.0f, static_cast<float>(val));
+                    }
+                }
+            } else {
+                #pragma omp parallel for schedule(static)
+                for (int c = 0; c < cols; ++c) {
+                    const int j = j0 + c;
+                    if (!valid_v[j]) {
+                        if (is_last_tile) xvx_diag[j] = 0.0f;
+                        continue;
+                    }
+                    const int32_t* const p_hi = p_tile_ptr + static_cast<size_t>(c) * static_cast<size_t>(ldP);
+                    const double mu_j = static_cast<double>(mu_v[j]);
+                    double tile_norm_sq = 0.0;
+                    #pragma omp simd reduction(+:tile_norm_sq)
+                    for (int rl = 0; rl < rc; ++rl) {
+                        const double val = ahi[rl] * static_cast<double>(p_hi[rl])
+                                         - mu_j * usq[rl];
+                        tile_norm_sq += val * val;
+                    }
+                    const double acc_sq = ukx_norm_sq[j] + tile_norm_sq;
+                    ukx_norm_sq[j] = acc_sq;
+                    if (is_last_tile) {
+                        const double val = (debias_scale * static_cast<double>(x_norm_v[j]) - acc_sq) / sig2e;
+                        xvx_diag[j] = std::max(0.0f, static_cast<float>(val));
+                    }
+                }
+            }
+        } else {
+            #pragma omp parallel
+            {
+                const int tid =
+                #ifdef _OPENMP
+                    omp_get_thread_num();
+                #else
+                    0;
+                #endif
+                int32_t* const ma = miss_buf.data() + static_cast<size_t>(tid) * miss_stride;
+                #pragma omp for schedule(dynamic, 16)
+                for (int c = 0; c < cols; ++c) {
+                    const int j = j0 + c;
+                    if (!valid_v[j]) {
+                        if (is_last_tile) xvx_diag[j] = 0.0f;
+                        continue;
+                    }
+
+                    const int32_t* const p_hi = p_tile_ptr + static_cast<size_t>(c) * static_cast<size_t>(ldP);
+                    const double mu_j = static_cast<double>(mu_v[j]);
+                    const auto& miss_list = snp_miss_samples[j];
+                    const bool has_miss = !miss_list.empty();
+
+                    double tile_norm_sq = 0.0;
+                    if (!has_miss) {
+                        if (tile.is_2slice) {
+                            const int32_t* const p_lo = p_hi + rc;
+                            #pragma omp simd reduction(+:tile_norm_sq)
+                            for (int rl = 0; rl < rc; ++rl) {
+                                const double val = ahi[rl] * static_cast<double>(p_hi[rl])
+                                                 + alo[rl] * static_cast<double>(p_lo[rl])
+                                                 - mu_j * usq[rl];
+                                tile_norm_sq += val * val;
+                            }
+                        } else {
+                            #pragma omp simd reduction(+:tile_norm_sq)
+                            for (int rl = 0; rl < rc; ++rl) {
+                                const double val = ahi[rl] * static_cast<double>(p_hi[rl])
+                                                 - mu_j * usq[rl];
+                                tile_norm_sq += val * val;
+                            }
+                        }
+                    } else {
+                        std::memset(ma, 0, static_cast<size_t>(qr) * sizeof(int32_t));
+                        for (int s : miss_list) {
+                            const int8_t* const q_col = q_base + static_cast<size_t>(s) * static_cast<size_t>(q_ld);
+                            #pragma omp simd
+                            for (int q = 0; q < qr; ++q) {
+                                ma[q] += static_cast<int32_t>(q_col[q]);
+                            }
+                        }
+                        if (tile.is_2slice) {
+                            const int32_t* const p_lo = p_hi + rc;
+                            const int32_t* const m_lo = ma + rc;
+                            #pragma omp simd reduction(+:tile_norm_sq)
+                            for (int rl = 0; rl < rc; ++rl) {
+                                const double val = ahi[rl] * (static_cast<double>(p_hi[rl]) + mu_j * static_cast<double>(ma[rl]))
+                                                 + alo[rl] * (static_cast<double>(p_lo[rl]) + mu_j * static_cast<double>(m_lo[rl]))
+                                                 - mu_j * usq[rl];
+                                tile_norm_sq += val * val;
+                            }
+                        } else {
+                            #pragma omp simd reduction(+:tile_norm_sq)
+                            for (int rl = 0; rl < rc; ++rl) {
+                                const double val = ahi[rl] * (static_cast<double>(p_hi[rl]) + mu_j * static_cast<double>(ma[rl]))
+                                                 - mu_j * usq[rl];
+                                tile_norm_sq += val * val;
+                            }
+                        }
+                    }
+                    const double acc_sq = ukx_norm_sq[j] + tile_norm_sq;
+                    ukx_norm_sq[j] = acc_sq;
+                    if (tile.is_2slice && ukx_norm_sq_hi_out != nullptr) {
+                        (*ukx_norm_sq_hi_out)[j] = acc_sq;
+                    }
+                    if (is_last_tile) {
+                        const double val = (debias_scale * static_cast<double>(x_norm_v[j]) - acc_sq) / sig2e;
+                        xvx_diag[j] = std::max(0.0f, static_cast<float>(val));
+                    }
+                }
+            }
+        }
+        if (prof) {
+            prof->xvx_reduce_s += std::chrono::duration<double>(Clock::now() - t_red0).count();
+        }
+    };
+
+    const int n_pad16 = (n + 15) & ~15;
+    if (q_uk.gpu_cache && q_uk.gpu_cache->valid() && ldG >= n_pad16) {
+        zero_pad_geno_i8_tail(const_cast<int8_t*>(G_block_i8), ldG, n, bs);
+        const size_t overflow_q_vram = (q_uk.gpu_cache->host_fallback_bytes() > 0)
+            ? static_cast<size_t>(n_pad16) * static_cast<size_t>((max_qr_all + 3) & ~3)
+            : 0ULL;
+        const int kSnpTileGpu = woodbury_gpu_tile_cols(
+            bs, ldG, static_cast<size_t>(max_ldP_all), 2ULL, q_uk.gpu_cache->vram_bytes(),
+            8192, snp_tile_override, overflow_q_vram);
+        bool gpu_ok = (kSnpTileGpu > 0);
+        bool any_reduced = false;
+        const double prof_gemm_before = prof ? prof->xvx_gemm_s : 0.0;
+        const double prof_red_before = prof ? prof->xvx_reduce_s : 0.0;
+        for (int j0 = 0; j0 < bs && gpu_ok; j0 += kSnpTileGpu) {
+            const int cols = std::min(kSnpTileGpu, bs - j0);
+            const double red_before = prof ? prof->xvx_reduce_s : 0.0;
+            const auto t_gpu0 = prof ? Clock::now() : Clock::time_point{};
+            const bool ok = q_uk.gpu_cache->project_snp_block(
+                cols,
+                G_block_i8 + static_cast<size_t>(j0) * static_cast<size_t>(ldG),
+                ldG,
+                [&](size_t ti, const int32_t* p_host, int ldP) {
+                    any_reduced = true;
+                    reduce_tile(ti, p_host, ldP, j0, cols);
+                });
+            if (prof) {
+                const double dt = std::chrono::duration<double>(Clock::now() - t_gpu0).count();
+                const double red_dt = prof->xvx_reduce_s - red_before;
+                prof->xvx_gemm_s += std::max(0.0, dt - red_dt);
+            }
+            if (!ok) {
+                gpu_ok = false;
+            }
+        }
+        if (gpu_ok) {
+            return;
+        }
+        if (prof) {
+            prof->xvx_gemm_s = prof_gemm_before;
+            prof->xvx_reduce_s = prof_red_before;
+        }
+        if (any_reduced) {
+            std::fill_n(ukx_norm_sq.data(), bs, 0.0);
+            if (ukx_norm_sq_hi_out != nullptr) {
+                std::fill_n(ukx_norm_sq_hi_out->data(), bs, 0.0);
+            }
+        }
+    }
+
     // Keep P_i32 strictly within the L3-derived budget (see resolve_mlma_p_budget_bytes):
     // expanding P_i32 to cover `bs` in 1 pass overflows L3 across all ~N/KC inner-K
     // sweeps, costing far more DRAM bandwidth than re-streaming pre-reordered Q.
@@ -2539,9 +2805,7 @@ inline void woodbury_xvx_diag_block_fast_i8(
 
     for (size_t ti = 0; ti < num_tiles; ++ti) {
         const auto& tile = q_uk.tiles[ti];
-        const bool is_last_tile = (ti + 1 == num_tiles);
         const int qr = tile.q_rows;
-        const int rc = tile.r_count;
         const int q_ld = (tile.q_ld > 0) ? tile.q_ld : qr;
         const int8_t* const q_base = tile.Q.get();
 
@@ -2566,18 +2830,6 @@ inline void woodbury_xvx_diag_block_fast_i8(
         }
         const size_t need_p = static_cast<size_t>(ldP) * static_cast<size_t>(kSnpTile);
         if (P_i32.size() < need_p) P_i32.resize(need_p);
-
-        const size_t miss_stride = ((static_cast<size_t>(qr) + 15) / 16) * 16;
-        if (block_has_miss) {
-            const size_t need_miss = static_cast<size_t>(max_threads) * miss_stride;
-            if (miss_buf.size() < need_miss) {
-                miss_buf.resize(need_miss);
-            }
-        }
-
-        const double* const ahi = tile.alpha_hi.data();
-        const double* const alo = tile.is_2slice ? tile.alpha_lo.data() : nullptr;
-        const double* const usq = tile.u_sum_q.data();
 
         for (int j0 = 0; j0 < bs; j0 += kSnpTile) {
             const int cols = std::min(kSnpTile, bs - j0);
@@ -2606,149 +2858,7 @@ inline void woodbury_xvx_diag_block_fast_i8(
                 prof->xvx_gemm_s += std::chrono::duration<double>(Clock::now() - t_gemm0).count();
             }
 
-            const auto t_red0 = prof ? Clock::now() : Clock::time_point{};
-            if (!block_has_miss) {
-                // Zero-missing fast path (post-Beagle): unswitched unit-stride SIMD reduction,
-                // fusing final xvx_diag normalization on the last tile.
-                if (tile.is_2slice) {
-                    #pragma omp parallel for schedule(static)
-                    for (int c = 0; c < cols; ++c) {
-                        const int j = j0 + c;
-                        if (!valid_v[j]) {
-                            if (is_last_tile) xvx_diag[j] = 0.0f;
-                            continue;
-                        }
-                        const int32_t* const p_hi = P_i32.data() + static_cast<size_t>(c) * static_cast<size_t>(ldP);
-                        const int32_t* const p_lo = p_hi + rc;
-                        const double mu_j = static_cast<double>(mu_v[j]);
-                        double tile_norm_sq = 0.0;
-                        #pragma omp simd reduction(+:tile_norm_sq)
-                        for (int rl = 0; rl < rc; ++rl) {
-                            const double val = ahi[rl] * static_cast<double>(p_hi[rl])
-                                             + alo[rl] * static_cast<double>(p_lo[rl])
-                                             - mu_j * usq[rl];
-                            tile_norm_sq += val * val;
-                        }
-                        const double acc_sq = ukx_norm_sq[j] + tile_norm_sq;
-                        ukx_norm_sq[j] = acc_sq;
-                        if (tile.is_2slice && ukx_norm_sq_hi_out != nullptr) {
-                            (*ukx_norm_sq_hi_out)[j] = acc_sq;
-                        }
-                        if (is_last_tile) {
-                            const double val = (debias_scale * static_cast<double>(x_norm_v[j]) - acc_sq) / sig2e;
-                            xvx_diag[j] = std::max(0.0f, static_cast<float>(val));
-                        }
-                    }
-                } else {
-                    #pragma omp parallel for schedule(static)
-                    for (int c = 0; c < cols; ++c) {
-                        const int j = j0 + c;
-                        if (!valid_v[j]) {
-                            if (is_last_tile) xvx_diag[j] = 0.0f;
-                            continue;
-                        }
-                        const int32_t* const p_hi = P_i32.data() + static_cast<size_t>(c) * static_cast<size_t>(ldP);
-                        const double mu_j = static_cast<double>(mu_v[j]);
-                        double tile_norm_sq = 0.0;
-                        #pragma omp simd reduction(+:tile_norm_sq)
-                        for (int rl = 0; rl < rc; ++rl) {
-                            const double val = ahi[rl] * static_cast<double>(p_hi[rl])
-                                             - mu_j * usq[rl];
-                            tile_norm_sq += val * val;
-                        }
-                        const double acc_sq = ukx_norm_sq[j] + tile_norm_sq;
-                        ukx_norm_sq[j] = acc_sq;
-                        if (is_last_tile) {
-                            const double val = (debias_scale * static_cast<double>(x_norm_v[j]) - acc_sq) / sig2e;
-                            xvx_diag[j] = std::max(0.0f, static_cast<float>(val));
-                        }
-                    }
-                }
-            } else {
-                #pragma omp parallel
-                {
-                    const int tid =
-                    #ifdef _OPENMP
-                        omp_get_thread_num();
-                    #else
-                        0;
-                    #endif
-                    int32_t* const ma = miss_buf.data() + static_cast<size_t>(tid) * miss_stride;
-                    #pragma omp for schedule(dynamic, 16)
-                    for (int c = 0; c < cols; ++c) {
-                        const int j = j0 + c;
-                        if (!valid_v[j]) {
-                            if (is_last_tile) xvx_diag[j] = 0.0f;
-                            continue;
-                        }
-
-                        const int32_t* const p_hi = P_i32.data() + static_cast<size_t>(c) * static_cast<size_t>(ldP);
-                        const double mu_j = static_cast<double>(mu_v[j]);
-                        const auto& miss_list = snp_miss_samples[j];
-                        const bool has_miss = !miss_list.empty();
-
-                        double tile_norm_sq = 0.0;
-                        if (!has_miss) {
-                            if (tile.is_2slice) {
-                                const int32_t* const p_lo = p_hi + rc;
-                                #pragma omp simd reduction(+:tile_norm_sq)
-                                for (int rl = 0; rl < rc; ++rl) {
-                                    const double val = ahi[rl] * static_cast<double>(p_hi[rl])
-                                                     + alo[rl] * static_cast<double>(p_lo[rl])
-                                                     - mu_j * usq[rl];
-                                    tile_norm_sq += val * val;
-                                }
-                            } else {
-                                #pragma omp simd reduction(+:tile_norm_sq)
-                                for (int rl = 0; rl < rc; ++rl) {
-                                    const double val = ahi[rl] * static_cast<double>(p_hi[rl])
-                                                     - mu_j * usq[rl];
-                                    tile_norm_sq += val * val;
-                                }
-                            }
-                        } else {
-                            std::memset(ma, 0, static_cast<size_t>(qr) * sizeof(int32_t));
-                            for (int s : miss_list) {
-                                const int8_t* const q_col = q_base + static_cast<size_t>(s) * static_cast<size_t>(q_ld);
-                                #pragma omp simd
-                                for (int q = 0; q < qr; ++q) {
-                                    ma[q] += static_cast<int32_t>(q_col[q]);
-                                }
-                            }
-                            if (tile.is_2slice) {
-                                const int32_t* const p_lo = p_hi + rc;
-                                const int32_t* const m_lo = ma + rc;
-                                #pragma omp simd reduction(+:tile_norm_sq)
-                                for (int rl = 0; rl < rc; ++rl) {
-                                    const double val = ahi[rl] * (static_cast<double>(p_hi[rl]) + mu_j * static_cast<double>(ma[rl]))
-                                                     + alo[rl] * (static_cast<double>(p_lo[rl]) + mu_j * static_cast<double>(m_lo[rl]))
-                                                     - mu_j * usq[rl];
-                                    tile_norm_sq += val * val;
-                                }
-                            } else {
-                                #pragma omp simd reduction(+:tile_norm_sq)
-                                for (int rl = 0; rl < rc; ++rl) {
-                                    const double val = ahi[rl] * (static_cast<double>(p_hi[rl]) + mu_j * static_cast<double>(ma[rl]))
-                                                     - mu_j * usq[rl];
-                                    tile_norm_sq += val * val;
-                                }
-                            }
-                        }
-                        const double acc_sq = ukx_norm_sq[j] + tile_norm_sq;
-                        ukx_norm_sq[j] = acc_sq;
-                        if (tile.is_2slice && ukx_norm_sq_hi_out != nullptr) {
-                            (*ukx_norm_sq_hi_out)[j] = acc_sq;
-                        }
-                        if (is_last_tile) {
-                            const double val = (debias_scale * static_cast<double>(x_norm_v[j]) - acc_sq) / sig2e;
-                            xvx_diag[j] = std::max(0.0f, static_cast<float>(val));
-                        }
-                    }
-                }
-            }
-            if (prof) {
-                prof->xvx_reduce_s += std::chrono::duration<double>(Clock::now() - t_red0).count();
-            }
+            reduce_tile(ti, P_i32.data(), ldP, j0, cols);
         }
     }
 }
@@ -2812,10 +2922,7 @@ inline void refine_adaptive_batch_fast_i8(
     // P_hi_cand and P_lo_cand (executed sequentially) never spill L3 on tall Q_lo tiles.
     size_t max_refine_ldP = 64;
     for (const auto& t : q_uk.tiles) {
-        if (!t.has_lo_refine) continue;
-        int ldp_t = ((t.r_count + 15) / 16) * 16;
-        if ((static_cast<size_t>(ldp_t) * sizeof(int32_t)) % 4096 == 0) ldp_t += 16;
-        max_refine_ldP = std::max(max_refine_ldP, static_cast<size_t>(std::max(t.r_count, ldp_t)));
+        if (t.has_lo_refine) max_refine_ldP = std::max(max_refine_ldP, static_cast<size_t>(woodbury_ldp(t.r_count)));
     }
     const size_t refine_p_budget = resolve_mlma_p_budget_bytes(0, max_threads);
     const size_t refine_budget_cols = refine_p_budget / (max_refine_ldP * sizeof(int32_t));
@@ -2824,13 +2931,143 @@ inline void refine_adaptive_batch_fast_i8(
     const int kBatchCols = balanced_snp_tile_cols(m_cand, max_batch_cols);
 #else
     constexpr int kSampleTile = 8192;
+    size_t max_refine_ldP = 64;
+    for (const auto& t : q_uk.tiles) {
+        if (t.has_lo_refine) max_refine_ldP = std::max(max_refine_ldP, static_cast<size_t>(woodbury_ldp(t.r_count)));
+    }
     const int kBatchCols = balanced_snp_tile_cols(m_cand, 1024);
 #endif
+
+    int max_refine_rc = 0;
+    for (const auto& t : q_uk.tiles) {
+        if (t.has_lo_refine) max_refine_rc = std::max(max_refine_rc, t.r_count);
+    }
+    if (batch_has_miss && max_refine_rc > 0) {
+        const size_t max_miss_stride = ((static_cast<size_t>(2 * max_refine_rc) + 15) / 16) * 16;
+        const size_t need_miss = static_cast<size_t>(max_threads) * max_miss_stride;
+        if (miss_acc_buf.size() < need_miss) miss_acc_buf.resize(need_miss);
+    }
 
     const double debias_2s = 1.0 + q_uk.delta_quant_2s;
     const double sig2e     = static_cast<double>(wb.sigma2_eff_f);
     std::vector<double> tail_norm_sq;
 
+    auto reduce_refine_tile = [&](size_t ti, const int32_t* p_hi_tile, const int32_t* p_lo_tile,
+                                  int ldP, int c0, int c_len) {
+        const auto& tile = q_uk.tiles[ti];
+        const int rc = tile.r_count;
+        const size_t miss_stride = ((static_cast<size_t>(2 * rc) + 15) / 16) * 16;
+        const double* const ahi   = tile.alpha_hi.data();
+        const double* const alo   = tile.alpha_lo.data();
+        const double* const usq2s = tile.u_sum_q_2s.data();
+        const int8_t* const q_hi_base = tile.Q.get();
+        const int8_t* const q_lo_base = tile.Q_lo_refine.get();
+        const int q_hi_ld = tile.q_ld;
+        const int q_lo_ld = tile.q_lo_ld;
+
+        #pragma omp parallel
+        {
+            const int tid =
+            #ifdef _OPENMP
+                omp_get_thread_num();
+            #else
+                0;
+            #endif
+            int32_t* const ma_hi = miss_acc_buf.data() + static_cast<size_t>(tid) * miss_stride;
+            int32_t* const ma_lo = ma_hi + rc;
+
+            #pragma omp for schedule(static)
+            for (int c = 0; c < c_len; ++c) {
+                const int g_idx = c0 + c;
+                const int32_t* const p_hi = p_hi_tile + static_cast<size_t>(c) * static_cast<size_t>(ldP);
+                const int32_t* const p_lo = p_lo_tile + static_cast<size_t>(c) * static_cast<size_t>(ldP);
+                const double mu_j = static_cast<double>(cand_mu[static_cast<size_t>(g_idx)]);
+                double tile_sq = 0.0;
+
+                if (!batch_has_miss || cand_miss[static_cast<size_t>(g_idx)].empty()) {
+                    #pragma omp simd reduction(+:tile_sq)
+                    for (int rl = 0; rl < rc; ++rl) {
+                        const double val = ahi[rl] * static_cast<double>(p_hi[rl])
+                                         + alo[rl] * static_cast<double>(p_lo[rl])
+                                         - mu_j * usq2s[rl];
+                        tile_sq += val * val;
+                    }
+                } else {
+                    std::memset(ma_hi, 0, static_cast<size_t>(2 * rc) * sizeof(int32_t));
+                    for (int s : cand_miss[static_cast<size_t>(g_idx)]) {
+                        const int8_t* const qh_s = q_hi_base + static_cast<size_t>(s) * static_cast<size_t>(q_hi_ld);
+                        const int8_t* const ql_s = q_lo_base + static_cast<size_t>(s) * static_cast<size_t>(q_lo_ld);
+                        #pragma omp simd
+                        for (int rl = 0; rl < rc; ++rl) {
+                            ma_hi[rl] += static_cast<int32_t>(qh_s[rl]);
+                            ma_lo[rl] += static_cast<int32_t>(ql_s[rl]);
+                        }
+                    }
+                    #pragma omp simd reduction(+:tile_sq)
+                    for (int rl = 0; rl < rc; ++rl) {
+                        const double val = ahi[rl] * (static_cast<double>(p_hi[rl]) + mu_j * static_cast<double>(ma_hi[rl]))
+                                         + alo[rl] * (static_cast<double>(p_lo[rl]) + mu_j * static_cast<double>(ma_lo[rl]))
+                                         - mu_j * usq2s[rl];
+                        tile_sq += val * val;
+                    }
+                }
+                tail_norm_sq[static_cast<size_t>(c)] += tile_sq;
+            }
+        }
+    };
+
+    const int n_pad16 = (n + 15) & ~15;
+    if (q_uk.gpu_cache && q_uk.gpu_cache->valid() && q_uk.gpu_cache->has_lo_refine() && ldG >= n_pad16) {
+        zero_pad_geno_i8_tail(const_cast<int8_t*>(cand_G_ptr), ldG, n, m_cand);
+        const size_t overflow_q_vram = (q_uk.gpu_cache->host_fallback_bytes() > 0)
+            ? static_cast<size_t>(n_pad16) * static_cast<size_t>((max_refine_rc + 3) & ~3)
+            : 0ULL;
+        const int kBatchColsGpu = woodbury_gpu_tile_cols(
+            m_cand, ldG, max_refine_ldP, 4ULL, q_uk.gpu_cache->vram_bytes(), 4096, 0, overflow_q_vram);
+
+        bool gpu_ok = (kBatchColsGpu > 0);
+        double gpu_reduce_s = 0.0;
+        const double gpu_gemm_start = prof ? std::chrono::duration<double>(Clock::now() - t_ref0).count() : 0.0;
+        for (int c0 = 0; c0 < m_cand && gpu_ok; c0 += kBatchColsGpu) {
+            const int c_len = std::min(kBatchColsGpu, m_cand - c0);
+            tail_norm_sq.assign(static_cast<size_t>(c_len), 0.0);
+            const bool ok = q_uk.gpu_cache->refine_candidates_batch(
+                c_len,
+                cand_G_ptr + static_cast<size_t>(c0) * static_cast<size_t>(ldG),
+                ldG,
+                [&](size_t ti, const int32_t* p_hi, const int32_t* p_lo, int ldP) {
+                    const auto tr0 = prof ? Clock::now() : Clock::time_point{};
+                    reduce_refine_tile(ti, p_hi, p_lo, ldP, c0, c_len);
+                    if (prof) {
+                        gpu_reduce_s += std::chrono::duration<double>(Clock::now() - tr0).count();
+                    }
+                });
+            if (!ok) {
+                gpu_ok = false;
+                break;
+            }
+            #pragma omp parallel for schedule(static) if (c_len >= 64)
+            for (int c = 0; c < c_len; ++c) {
+                const int g_idx = c0 + c;
+                const double tot_sq = cand_ukx_hi[static_cast<size_t>(g_idx)] + tail_norm_sq[static_cast<size_t>(c)];
+                const double val = (debias_2s * static_cast<double>(cand_x_norm[static_cast<size_t>(g_idx)]) - tot_sq) / sig2e;
+                cand_xvx_out[static_cast<size_t>(g_idx)] = std::max(0.0f, static_cast<float>(val));
+            }
+        }
+        if (gpu_ok) {
+            if (prof) {
+                const double tot_s = std::chrono::duration<double>(Clock::now() - t_ref0).count();
+                const double gemm_s = std::max(0.0, (tot_s - gpu_gemm_start) - gpu_reduce_s);
+                prof->refined_snps += static_cast<uint64_t>(m_cand);
+                prof->xvx_gemm_s += gemm_s;
+                prof->refine_gemm_s += gemm_s;
+                prof->xvx_reduce_s += std::max(0.0, tot_s - gemm_s);
+            }
+            return;
+        }
+    }
+
+    const auto t_cpu_ref0 = prof ? Clock::now() : Clock::time_point{};
     for (int c0 = 0; c0 < m_cand; c0 += kBatchCols) {
         const int c_len = std::min(kBatchCols, m_cand - c0);
         tail_norm_sq.assign(static_cast<size_t>(c_len), 0.0);
@@ -2847,12 +3084,6 @@ inline void refine_adaptive_batch_fast_i8(
             const size_t need_p = static_cast<size_t>(ldP) * static_cast<size_t>(c_len);
             if (P_hi_cand.size() < need_p) P_hi_cand.resize(need_p);
             if (P_lo_cand.size() < need_p) P_lo_cand.resize(need_p);
-
-            const size_t miss_stride = ((static_cast<size_t>(2 * rc) + 15) / 16) * 16;
-            if (batch_has_miss) {
-                const size_t need_miss = static_cast<size_t>(max_threads) * miss_stride;
-                if (miss_acc_buf.size() < need_miss) miss_acc_buf.resize(need_miss);
-            }
 
             const auto t_g0 = prof ? Clock::now() : Clock::time_point{};
             for (int s0 = 0; s0 < n; s0 += kSampleTile) {
@@ -2894,63 +3125,7 @@ inline void refine_adaptive_batch_fast_i8(
                 refine_gemm_s += gs;
             }
 
-            const double* const ahi   = tile.alpha_hi.data();
-            const double* const alo   = tile.alpha_lo.data();
-            const double* const usq2s = tile.u_sum_q_2s.data();
-            const int8_t* const q_hi_base = tile.Q.get();
-            const int8_t* const q_lo_base = tile.Q_lo_refine.get();
-            const int q_hi_ld = tile.q_ld;
-            const int q_lo_ld = tile.q_lo_ld;
-
-            #pragma omp parallel
-            {
-                const int tid =
-                #ifdef _OPENMP
-                    omp_get_thread_num();
-                #else
-                    0;
-                #endif
-                int32_t* const ma_hi = miss_acc_buf.data() + static_cast<size_t>(tid) * miss_stride;
-                int32_t* const ma_lo = ma_hi + rc;
-
-                #pragma omp for schedule(static)
-                for (int c = 0; c < c_len; ++c) {
-                    const int g_idx = c0 + c;
-                    const int32_t* const p_hi = P_hi_cand.data() + static_cast<size_t>(c) * static_cast<size_t>(ldP);
-                    const int32_t* const p_lo = P_lo_cand.data() + static_cast<size_t>(c) * static_cast<size_t>(ldP);
-                    const double mu_j = static_cast<double>(cand_mu[static_cast<size_t>(g_idx)]);
-                    double tile_sq = 0.0;
-
-                    if (!batch_has_miss || cand_miss[static_cast<size_t>(g_idx)].empty()) {
-                        #pragma omp simd reduction(+:tile_sq)
-                        for (int rl = 0; rl < rc; ++rl) {
-                            const double val = ahi[rl] * static_cast<double>(p_hi[rl])
-                                             + alo[rl] * static_cast<double>(p_lo[rl])
-                                             - mu_j * usq2s[rl];
-                            tile_sq += val * val;
-                        }
-                    } else {
-                        std::memset(ma_hi, 0, static_cast<size_t>(2 * rc) * sizeof(int32_t));
-                        for (int s : cand_miss[static_cast<size_t>(g_idx)]) {
-                            const int8_t* const qh_s = q_hi_base + static_cast<size_t>(s) * static_cast<size_t>(q_hi_ld);
-                            const int8_t* const ql_s = q_lo_base + static_cast<size_t>(s) * static_cast<size_t>(q_lo_ld);
-                            #pragma omp simd
-                            for (int rl = 0; rl < rc; ++rl) {
-                                ma_hi[rl] += static_cast<int32_t>(qh_s[rl]);
-                                ma_lo[rl] += static_cast<int32_t>(ql_s[rl]);
-                            }
-                        }
-                        #pragma omp simd reduction(+:tile_sq)
-                        for (int rl = 0; rl < rc; ++rl) {
-                            const double val = ahi[rl] * (static_cast<double>(p_hi[rl]) + mu_j * static_cast<double>(ma_hi[rl]))
-                                             + alo[rl] * (static_cast<double>(p_lo[rl]) + mu_j * static_cast<double>(ma_lo[rl]))
-                                             - mu_j * usq2s[rl];
-                            tile_sq += val * val;
-                        }
-                    }
-                    tail_norm_sq[static_cast<size_t>(c)] += tile_sq;
-                }
-            }
+            reduce_refine_tile(ti, P_hi_cand.data(), P_lo_cand.data(), ldP, c0, c_len);
         }
 
         #pragma omp parallel for schedule(static) if (c_len >= 64)
@@ -2964,7 +3139,7 @@ inline void refine_adaptive_batch_fast_i8(
 
     if (prof) {
         prof->refined_snps += static_cast<uint64_t>(m_cand);
-        const double ref_tot_s = std::chrono::duration<double>(Clock::now() - t_ref0).count();
+        const double ref_tot_s = std::chrono::duration<double>(Clock::now() - t_cpu_ref0).count();
         prof->xvx_reduce_s += std::max(0.0, ref_tot_s - refine_gemm_s);
     }
 }

@@ -26,6 +26,7 @@ enum class PcaLoadMode : uint8_t { Auto = 0, Direct = 1, Async = 2 };
 enum class SvdMethod : uint8_t { Power = 0, Nystrom = 1 };
 enum class GenoModel : uint8_t { Additive = 0, Dominance = 1, NonAdditive = 2 };
 enum class EigenvecFormat : uint8_t { Text = 0, Bin32 = 1, Bin16 = 2, Both = 3 };
+enum class GpuCliMode : uint8_t { Auto = 0, On = 1, Off = 2 };
 
 constexpr const char* geno_model_name(GenoModel m) {
     switch (m) {
@@ -40,6 +41,9 @@ struct GlobalOptions {
     std::optional<std::string> out;
     std::optional<int> threads;  // nullopt = unset (fall back to OMP_NUM_THREADS or 1)
     bool verbose = false;
+    std::optional<GpuCliMode> gpu_mode;  // nullopt = auto (or $GCTA_GPU)
+    std::optional<int> gpu_device;
+    std::optional<double> gpu_vram_gb;
 
     std::string out_prefix() const { return out.value_or("output"); }
 };

@@ -16,6 +16,7 @@
   #include <omp.h>
 #endif
 #include "Logger.h"
+#include "gpu_cublaslt.hpp"
 
 #if defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC)) || defined(__amd64)
   #define GCTA_CPU_x86 1
@@ -26,6 +27,7 @@
 
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
   #define GCTA_CPU_ARM 1
+  #include <arm_neon.h>
 #else
   #define GCTA_CPU_ARM 0
 #endif
@@ -1118,6 +1120,101 @@ inline void f32_to_bf16_rne_avx512bf16(const float* src, uint16_t* dst, size_t n
 }
 #endif
 
+// Portable IEEE 754 binary16 (FP16) conversion helpers with Round-to-Nearest-Even (RNE).
+inline uint16_t f32_to_fp16_rne_one_scalar(float x) noexcept {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, sizeof(u));
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const uint32_t abs_u = u & 0x7FFFFFFFu;
+    if (abs_u > 0x7F800000u) {
+        // Quiet NaN preservation
+        return static_cast<uint16_t>(sign | 0x7E00u | ((abs_u >> 13) & 0x03FFu));
+    }
+    const int32_t exp = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = u & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x00800000u;
+        const int shift = 14 - exp;
+        const uint32_t round_bit = 1u << (shift - 1);
+        const uint32_t sticky = (mant & (round_bit - 1u)) != 0u;
+        const uint32_t lsb = (mant >> shift) & 1u;
+        return static_cast<uint16_t>(sign | ((mant + round_bit - 1u + (sticky | lsb)) >> shift));
+    }
+    if (exp >= 31) {
+        return static_cast<uint16_t>(sign | 0x7C00u);
+    }
+    const uint32_t round_bit = 0x00001000u;
+    const uint32_t sticky = (mant & 0x00000FFFu) != 0u;
+    const uint32_t lsb = (mant >> 13) & 1u;
+    uint32_t h = sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13);
+    h += ((mant & round_bit) != 0u) && (sticky || lsb);
+    return static_cast<uint16_t>(h);
+}
+
+inline float fp16_to_f32_one_scalar(uint16_t h) noexcept {
+    const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+    const uint32_t exp = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
+    uint32_t mant = static_cast<uint32_t>(h) & 0x03FFu;
+    uint32_t u = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            u = sign;
+        } else {
+            uint32_t e = 127 - 14;
+            while ((mant & 0x0400u) == 0u) {
+                mant <<= 1;
+                --e;
+            }
+            mant &= 0x03FFu;
+            u = sign | (e << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        u = sign | 0x7F800000u | (mant != 0u ? ((mant << 13) | 0x00400000u) : 0u);
+    } else {
+        u = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+#if GCTA_CPU_x86 && (defined(__GNUC__) || defined(__clang__))
+#if defined(__F16C__)
+inline void f32_to_fp16_rne_f16c(const float* src, uint16_t* dst, size_t n) noexcept {
+#else
+__attribute__((target("avx,f16c"), noinline))
+inline void f32_to_fp16_rne_f16c(const float* src, uint16_t* dst, size_t n) noexcept {
+#endif
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 vf = _mm256_loadu_ps(src + i);
+        const __m128i vh = _mm256_cvtps_ph(vf, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), vh);
+    }
+    for (; i < n; ++i) {
+        dst[i] = f32_to_fp16_rne_one_scalar(src[i]);
+    }
+}
+
+#if defined(__F16C__)
+inline void fp16_to_f32_f16c(const uint16_t* src, float* dst, size_t n) noexcept {
+#else
+__attribute__((target("avx,f16c"), noinline))
+inline void fp16_to_f32_f16c(const uint16_t* src, float* dst, size_t n) noexcept {
+#endif
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m128i vh = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        const __m256 vf = _mm256_cvtph_ps(vh);
+        _mm256_storeu_ps(dst + i, vf);
+    }
+    for (; i < n; ++i) {
+        dst[i] = fp16_to_f32_one_scalar(src[i]);
+    }
+}
+#endif
+
 }  // namespace gcta_cpu_detail
 
 // Compute C(rows x cols, column-major, leading dim ldc) = A(rows x K, lda) * B(cols x K, ldb)^T
@@ -1212,6 +1309,12 @@ inline void gcta_gemm_s8s8s32_colmajor_nn(
     std::vector<float>& scratch_C_f32)
 {
     if (rows <= 0 || cols <= 0 || K <= 0) return;
+    if (gcta_gpu::has_int8_imma() &&
+        static_cast<size_t>(rows) * static_cast<size_t>(cols) * static_cast<size_t>(K) >= (1ULL << 24)) {
+        if (gcta_gpu::gemm_s8s8s32_colmajor_nn_host(rows, cols, K, A, lda, B, ldb, C, ldc, beta)) {
+            return;
+        }
+    }
 #if GCTA_HAS_AOCL_S8_GEMM
     (void)scratch_A_f32;
     (void)scratch_B_f32;
@@ -1329,6 +1432,12 @@ inline void gcta_gemm_u8s8s32_colmajor_nn_reordered(
     std::vector<float>& scratch_C_f32)
 {
     if (rows <= 0 || cols <= 0 || K <= 0) return;
+    if (gcta_gpu::has_int8_imma() &&
+        static_cast<size_t>(rows) * static_cast<size_t>(cols) * static_cast<size_t>(K) >= (1ULL << 24)) {
+        if (gcta_gpu::gemm_s8s8s32_colmajor_nn_host(rows, cols, K, A_fallback_col, lda, B, ldb, C, ldc, beta)) {
+            return;
+        }
+    }
 #if GCTA_HAS_AOCL_S8_GEMM
     if (A_reordered != nullptr) {
         (void)A_fallback_col;
@@ -1444,6 +1553,12 @@ inline void gcta_gemm_u8s8s32_kmajor_nt_beta(
     std::vector<float>& scratch_C_f32)
 {
     if (rows <= 0 || cols <= 0 || K <= 0) return;
+    if (gcta_gpu::has_int8_imma() &&
+        static_cast<size_t>(rows) * static_cast<size_t>(cols) * static_cast<size_t>(K) >= (1ULL << 26)) {
+        if (gcta_gpu::gemm_u8s8s32_kmajor_nt_host(rows, cols, K, A_kmajor, ldK, B_kmajor, C, ldc, beta)) {
+            return;
+        }
+    }
 #if GCTA_HAS_AOCL_S8_GEMM
     (void)scratch_A_f32;
     (void)scratch_B_f32;
@@ -1583,6 +1698,12 @@ inline void gcta_gemm_u8s8s32_kmajor_nt_beta_reordered(
     std::vector<float>& scratch_C_f32)
 {
     if (rows <= 0 || cols <= 0 || K <= 0) return;
+    if (gcta_gpu::has_int8_imma() &&
+        static_cast<size_t>(rows) * static_cast<size_t>(cols) * static_cast<size_t>(K) >= (1ULL << 26)) {
+        if (gcta_gpu::gemm_u8s8s32_kmajor_nt_host(rows, cols, K, A_fallback_kmajor, ldK, B_kmajor, C, ldc, beta)) {
+            return;
+        }
+    }
 #if GCTA_HAS_AOCL_S8_GEMM
     if (A_reordered != nullptr) {
         (void)A_fallback_kmajor;
@@ -1766,6 +1887,12 @@ inline void gcta_gemm_u8s8s32_kmajor_nt_rowmajor_beta(
     std::vector<float>& scratch_C_f32)
 {
     if (rows <= 0 || cols <= 0 || K <= 0) return;
+    if (gcta_gpu::has_int8_imma() &&
+        static_cast<size_t>(rows) * static_cast<size_t>(cols) * static_cast<size_t>(K) >= (1ULL << 26)) {
+        if (gcta_gpu::gemm_u8s8s32_kmajor_nt_rowmajor_host(rows, cols, K, A_kmajor, ldK, B_kmajor, C, ldc, beta)) {
+            return;
+        }
+    }
 #if GCTA_HAS_AOCL_S8_GEMM
     (void)scratch_A_f32;
     (void)scratch_B_f32;
@@ -1983,6 +2110,81 @@ inline void gcta_bf16_to_f32(const uint16_t* src, float* dst, size_t n) noexcept
         std::memcpy(dst + i, &u, sizeof(u));
     }
 }
+
+// Convert n float32 values to IEEE binary16 (FP16, stored as uint16_t bit patterns)
+// with Round-to-Nearest-Even (RNE), subnormal support, and Inf/qNaN preservation.
+inline void gcta_f32_to_fp16_rne(const float* src, uint16_t* dst, size_t n) noexcept {
+    if (n == 0) return;
+#if GCTA_CPU_x86 && (defined(__GNUC__) || defined(__clang__))
+  #if defined(__F16C__)
+    gcta_cpu_detail::f32_to_fp16_rne_f16c(src, dst, n);
+  #else
+    static const bool has_f16c = __builtin_cpu_supports("avx") && __builtin_cpu_supports("f16c");
+    if (has_f16c) {
+        gcta_cpu_detail::f32_to_fp16_rne_f16c(src, dst, n);
+        return;
+    }
+    for (size_t i = 0; i < n; ++i) dst[i] = gcta_cpu_detail::f32_to_fp16_rne_one_scalar(src[i]);
+  #endif
+#elif GCTA_CPU_ARM
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        vst1_u16(dst + i, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(src + i))));
+    }
+    for (; i < n; ++i) dst[i] = gcta_cpu_detail::f32_to_fp16_rne_one_scalar(src[i]);
+#else
+    for (size_t i = 0; i < n; ++i) dst[i] = gcta_cpu_detail::f32_to_fp16_rne_one_scalar(src[i]);
+#endif
+}
+
+// Convert n IEEE binary16 (FP16, uint16_t bit patterns) values to float32.
+inline void gcta_fp16_to_f32(const uint16_t* src, float* dst, size_t n) noexcept {
+    if (n == 0) return;
+#if GCTA_CPU_x86 && (defined(__GNUC__) || defined(__clang__))
+  #if defined(__F16C__)
+    gcta_cpu_detail::fp16_to_f32_f16c(src, dst, n);
+  #else
+    static const bool has_f16c = __builtin_cpu_supports("avx") && __builtin_cpu_supports("f16c");
+    if (has_f16c) {
+        gcta_cpu_detail::fp16_to_f32_f16c(src, dst, n);
+        return;
+    }
+    for (size_t i = 0; i < n; ++i) dst[i] = gcta_cpu_detail::fp16_to_f32_one_scalar(src[i]);
+  #endif
+#elif GCTA_CPU_ARM
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        vst1q_f32(dst + i, vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(src + i))));
+    }
+    for (; i < n; ++i) dst[i] = gcta_cpu_detail::fp16_to_f32_one_scalar(src[i]);
+#else
+    for (size_t i = 0; i < n; ++i) dst[i] = gcta_cpu_detail::fp16_to_f32_one_scalar(src[i]);
+#endif
+}
+
+namespace gcta_cpu_detail {
+
+inline bool& prepacked_16_is_fp16_tls() noexcept {
+    thread_local bool v = false;
+    return v;
+}
+
+class ScopedPrepacked16IsFp16 {
+public:
+    explicit ScopedPrepacked16IsFp16(bool is_fp16) noexcept
+        : prev_(prepacked_16_is_fp16_tls()) {
+        prepacked_16_is_fp16_tls() = is_fp16;
+    }
+    ~ScopedPrepacked16IsFp16() {
+        prepacked_16_is_fp16_tls() = prev_;
+    }
+    ScopedPrepacked16IsFp16(const ScopedPrepacked16IsFp16&) = delete;
+    ScopedPrepacked16IsFp16& operator=(const ScopedPrepacked16IsFp16&) = delete;
+private:
+    bool prev_;
+};
+
+}  // namespace gcta_cpu_detail
 
 // Compute column-major C_f32(m x n, ldc) = alpha * opA(A_bf16) * opB(B_bf16) + beta * C_f32
 // where transA, transB are 'N'/'n' or 'T'/'t'.

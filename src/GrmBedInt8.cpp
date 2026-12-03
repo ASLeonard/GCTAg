@@ -13,6 +13,7 @@
 #include "bed_simd.hpp"
 #include "constants.hpp"
 #include "cpu.h"
+#include "gpu_cublaslt.hpp"
 #include "grm_binary_io.hpp"
 #include "grm_format.hpp"
 #include "mem.hpp"
@@ -1040,8 +1041,13 @@ inline std::pair<int, int> lower_tri_col_range(int cols, int tid, int nthreads) 
 inline int solve_tile_budget_end(int rs, int full_re, double budget_elems) {
     const double drs = rs;
     const double disc = 1.0 + 4.0 * (2.0 * budget_elems + drs * (drs + 1.0));
-    const int re = static_cast<int>(std::floor((-1.0 + std::sqrt(disc)) / 2.0));
-    return std::min(re, full_re);
+    int re = static_cast<int>(std::floor((-1.0 + std::sqrt(disc)) / 2.0));
+    re = std::min(re, full_re);
+    if (gcta_gpu::has_int8_imma() && re < full_re) {
+        const int aligned_re = re & ~15;
+        if (aligned_re > rs) re = aligned_re;
+    }
+    return re;
 }
 
 inline bool tile_budget_covers_whole(int full_rs, int full_re, double budget_elems) {
@@ -1137,6 +1143,29 @@ public:
                 tiling_enabled_ = false;
             }
         }
+
+        size_t gpu_c_cap_bytes = 0;
+        if (gcta_gpu::has_int8_imma() && allow_i32_mode_ && !is_sparse) {
+            const size_t eff_block_cap = std::min<size_t>(
+                static_cast<size_t>(cfg_.n_marker_block), std::max<size_t>(1, all_locs_.size()));
+            const size_t km_bytes =
+                static_cast<size_t>(grm_n_) * static_cast<size_t>(pad_kmajor_ldk(static_cast<int>(eff_block_cap)));
+            const size_t usable_vram = gcta_gpu::usable_vram_bytes();
+            if (usable_vram > 2ULL * km_bytes + (256ULL << 20)) {
+                const size_t cap = usable_vram - 2ULL * km_bytes - (128ULL << 20);
+                if (cap >= static_cast<size_t>(part_re_) * sizeof(int32_t) * 16ULL) {
+                    gpu_c_cap_bytes = cap;
+                    if (!tiling_enabled_ &&
+                        !tile_budget_covers_whole(part_rs_, part_re_, static_cast<double>(gpu_c_cap_bytes) / 4.0)) {
+                        tiling_enabled_ = true;
+                        tile_budget_bytes_ = static_cast<double>(gpu_c_cap_bytes);
+                        LOGGER.info(0, "Enabling GPU VRAM-resident tiling (C_i32 cap {:.3f} GB).",
+                                    tile_budget_bytes_ / (1024.0 * 1024.0 * 1024.0));
+                    }
+                }
+            }
+        }
+
         if (tiling_enabled_ && total_bed_bytes_ >= (32ULL << 30)) {
             reader_->set_drop_read_cache(true);
         }
@@ -1153,7 +1182,10 @@ public:
             staged_flush_enabled_ = !is_sparse && allow_i32_mode_ &&
                                     (static_cast<double>(part_re_) * staged_bpe <= tile_budget_bytes_);
             const double tile_plan_bpe = staged_flush_enabled_ ? staged_bpe : initial_bpe;
-            const double budget_elems = tile_budget_bytes_ / tile_plan_bpe;
+            double budget_elems = tile_budget_bytes_ / tile_plan_bpe;
+            if (gpu_c_cap_bytes > 0 && allow_i32_mode_) {
+                budget_elems = std::min(budget_elems, static_cast<double>(gpu_c_cap_bytes) / 4.0);
+            }
             std::vector<std::pair<int, int>> est_ranges;
             std::vector<int> tmp_lds;
             std::vector<size_t> tmp_offs;
@@ -1232,7 +1264,11 @@ public:
                     logged_missing_rebudget = true;
                     LOGGER.info(0, "  Missing genotypes detected; adapting remaining tile budget to 12 B/elem (double GRM + N).");
                 }
-                re = solve_tile_budget_end(rs, part_re_, tile_budget_bytes_ / cur_bpe);
+                double cur_budget_elems = tile_budget_bytes_ / cur_bpe;
+                if (gpu_c_cap_bytes > 0 && allow_i32_mode_ && !effective_missing) {
+                    cur_budget_elems = std::min(cur_budget_elems, static_cast<double>(gpu_c_cap_bytes) / 4.0);
+                }
+                re = solve_tile_budget_end(rs, part_re_, cur_budget_elems);
                 if (re <= rs) {
                     const uint64_t need_bytes = static_cast<uint64_t>(rs + 1) * static_cast<uint64_t>(cur_bpe);
                     LOGGER.error(0, "--GRM-tile-budget is too small: the next row (sample offset {}) alone needs {:.3f} GB ({:.0f} B/elem), but the budget is only {:.3f} GB. Increase --GRM-tile-budget.",
@@ -1317,6 +1353,12 @@ public:
             }
 
             skip_global_state_ = true;
+
+            if (grm_is_i32_ && !first_accum_ && gpu_session_.has_resident_c()) {
+                if (!gpu_session_.download_c_i32(i32_slab_.data(), cur_i32_elems_)) {
+                    LOGGER.e(0, "GPU GRM download failed.");
+                }
+            }
 
             if (is_first_tile) {
                 if (sd_sum_ > 0.0 && num_valid_markers_ > 0) {
@@ -1883,6 +1925,7 @@ private:
     }
 
     void release_slabs() noexcept {
+        gpu_session_.release();
         clear_strip_views();
         i32_slab_.reset();
         f64_slab_.reset();
@@ -1929,11 +1972,13 @@ private:
         std::vector<size_t> offs;
         const size_t need_elems = compute_tile_strip_layout(tile_rs_, tile_re_, as_i32, strip_ld_, offs);
         const size_t num_strips = strip_ld_.size();
+        cur_strip_offs_ = offs;
 
         if (as_i32) {
             f64_slab_.reset();
             N_slab_.reset();
             tile_has_N_ = false;
+            cur_i32_elems_ = need_elems;
             const size_t alloc_elems = std::max(need_elems, planned_i32_slab_elems_);
             if (!i32_slab_.ensure(alloc_elems, /*parallel_first_touch=*/true)) {
                 release_slabs();
@@ -1945,7 +1990,15 @@ private:
             for (size_t s = 0; s < num_strips; ++s) {
                 strips_i32_[s] = i32_slab_.data() + offs[s];
             }
+            if (gcta_gpu::has_int8_imma() && !opts_.sparse_cutoff.has_value()) {
+                const size_t eff_block_cap = std::min<size_t>(
+                    static_cast<size_t>(cfg_.n_marker_block), std::max<size_t>(1, all_locs_.size()));
+                (void)gpu_session_.begin_tile(
+                    need_elems, tile_cols_, pad_kmajor_ldk(static_cast<int>(eff_block_cap)));
+            }
         } else {
+            gpu_session_.release();
+            cur_i32_elems_ = 0;
             i32_slab_.reset();
             if (!f64_slab_.ensure(need_elems, /*parallel_first_touch=*/true)) {
                 release_slabs();
@@ -2004,6 +2057,12 @@ private:
 
     void promote_i32_to_f64() {
         if (!grm_is_i32_) return;
+        if (!first_accum_ && gpu_session_.has_resident_c()) {
+            if (!gpu_session_.download_c_i32(i32_slab_.data(), cur_i32_elems_)) {
+                LOGGER.e(0, "GPU GRM download failed during f64 promotion.");
+            }
+        }
+        gpu_session_.release();
         if (tile_budget_bytes_ > 0.0) {
             const double drs = tile_rs_;
             const double dre = tile_re_;
@@ -2319,6 +2378,13 @@ private:
                             static_cast<size_t>(ldK),
                             valid_mu_.data(), r_raw_.data() + s_beg);
                     }
+                    const int K_pad16 = (K + 15) & ~15;
+                    if (K_pad16 > K && K_pad16 <= ldK) {
+                        const size_t pad_bytes = static_cast<size_t>(K_pad16 - K);
+                        for (int s = s_beg; s < s_end; ++s) {
+                            std::memset(kmajor_base + static_cast<size_t>(s) * ldK + K, 0, pad_bytes);
+                        }
+                    }
                 }
             }
         }
@@ -2459,62 +2525,74 @@ private:
 
         if (grm_is_i32_) {
             const int32_t beta = first_accum ? 0 : 1;
-            int max_cols = std::max(H, static_cast<int>((2000000000ULL / static_cast<uint64_t>(std::max(1, ldK))) & ~63ULL));
-            if (cfg_.gemm_col_chunk > 0) {
-                max_cols = std::min(max_cols, cfg_.gemm_col_chunk);
-            }
+            if (gpu_session_.has_resident_c()) {
+                if (!gpu_session_.accumulate_block_i32(
+                        K, decode_rows, ldK, kmajor_base,
+                        tile_rs_, tile_rows_, H,
+                        is_rowmajor,
+                        cfg_.diag_mode == gcta_cli::GrmDiagMode::Fused,
+                        cfg_.diag_block, beta,
+                        cur_strip_offs_, strip_ld_)) {
+                    LOGGER.e(0, "GPU INT8 GRM accumulation failed.");
+                }
+            } else {
+                int max_cols = std::max(H, static_cast<int>((2000000000ULL / static_cast<uint64_t>(std::max(1, ldK))) & ~63ULL));
+                if (cfg_.gemm_col_chunk > 0) {
+                    max_cols = std::min(max_cols, cfg_.gemm_col_chunk);
+                }
 
-            for (int s = 0; s < num_strips; ++s) {
-                const int r0 = s * H;
-                const int rows = std::min(H, tile_rows_ - r0);
-                const int global_r0 = tile_rs_ + r0;
-                const int8_t* const A_strip = kmajor_base + static_cast<size_t>(global_r0) * ldK;
-                int32_t* const strip_base = std::assume_aligned<64>(strips_i32_[static_cast<size_t>(s)]);
-                const int s_ld = strip_ld_[static_cast<size_t>(s)];
+                for (int s = 0; s < num_strips; ++s) {
+                    const int r0 = s * H;
+                    const int rows = std::min(H, tile_rows_ - r0);
+                    const int global_r0 = tile_rs_ + r0;
+                    const int8_t* const A_strip = kmajor_base + static_cast<size_t>(global_r0) * ldK;
+                    int32_t* const strip_base = std::assume_aligned<64>(strips_i32_[static_cast<size_t>(s)]);
+                    const int s_ld = strip_ld_[static_cast<size_t>(s)];
 
-                if (cfg_.diag_mode == gcta_cli::GrmDiagMode::Fused) {
-                    const int total_cols = global_r0 + rows;
-                    for (int c0 = 0; c0 < total_cols; c0 += max_cols) {
-                        const int cols = std::min(max_cols, total_cols - c0);
-                        const int8_t* const B_strip = kmajor_base + static_cast<size_t>(c0) * ldK;
-                        if (is_rowmajor) {
-                            gcta_gemm_u8s8s32_kmajor_nt_rowmajor_beta(
-                                rows, cols, K, A_strip, ldK, B_strip,
-                                strip_base + c0, s_ld, beta,
-                                scratch_A_f32_, scratch_B_f32_, scratch_C_f32_);
-                        } else {
-                            gcta_gemm_u8s8s32_kmajor_nt_beta(
-                                rows, cols, K, A_strip, ldK, B_strip,
-                                strip_base + static_cast<size_t>(c0) * s_ld, s_ld, beta,
-                                scratch_A_f32_, scratch_B_f32_, scratch_C_f32_);
+                    if (cfg_.diag_mode == gcta_cli::GrmDiagMode::Fused) {
+                        const int total_cols = global_r0 + rows;
+                        for (int c0 = 0; c0 < total_cols; c0 += max_cols) {
+                            const int cols = std::min(max_cols, total_cols - c0);
+                            const int8_t* const B_strip = kmajor_base + static_cast<size_t>(c0) * ldK;
+                            if (is_rowmajor) {
+                                gcta_gemm_u8s8s32_kmajor_nt_rowmajor_beta(
+                                    rows, cols, K, A_strip, ldK, B_strip,
+                                    strip_base + c0, s_ld, beta,
+                                    scratch_A_f32_, scratch_B_f32_, scratch_C_f32_);
+                            } else {
+                                gcta_gemm_u8s8s32_kmajor_nt_beta(
+                                    rows, cols, K, A_strip, ldK, B_strip,
+                                    strip_base + static_cast<size_t>(c0) * s_ld, s_ld, beta,
+                                    scratch_A_f32_, scratch_B_f32_, scratch_C_f32_);
+                            }
                         }
-                    }
-                } else {
-                    for (int c0 = 0; c0 < global_r0; c0 += max_cols) {
-                        const int cols = std::min(max_cols, global_r0 - c0);
-                        const int8_t* const B_strip = kmajor_base + static_cast<size_t>(c0) * ldK;
-                        if (is_rowmajor) {
-                            gcta_gemm_u8s8s32_kmajor_nt_rowmajor_beta(
-                                rows, cols, K, A_strip, ldK, B_strip,
-                                strip_base + c0, s_ld, beta,
-                                scratch_A_f32_, scratch_B_f32_, scratch_C_f32_);
-                        } else {
-                            gcta_gemm_u8s8s32_kmajor_nt_beta(
-                                rows, cols, K, A_strip, ldK, B_strip,
-                                strip_base + static_cast<size_t>(c0) * s_ld, s_ld, beta,
-                                scratch_A_f32_, scratch_B_f32_, scratch_C_f32_);
-                        }
-                    }
-                    if (is_rowmajor) {
-                        gcta_syrk_u8s8s32_lower_kmajor_nt_rowmajor_beta(
-                            rows, K, A_strip, ldK,
-                            strip_base + global_r0, s_ld, beta,
-                            scratch_A_f32_, scratch_B_f32_, scratch_C_f32_, cfg_.diag_block);
                     } else {
-                        gcta_syrk_u8s8s32_lower_kmajor_nt_beta(
-                            rows, K, A_strip, ldK,
-                            strip_base + static_cast<size_t>(global_r0) * s_ld, s_ld, beta,
-                            scratch_A_f32_, scratch_C_f32_, cfg_.diag_block);
+                        for (int c0 = 0; c0 < global_r0; c0 += max_cols) {
+                            const int cols = std::min(max_cols, global_r0 - c0);
+                            const int8_t* const B_strip = kmajor_base + static_cast<size_t>(c0) * ldK;
+                            if (is_rowmajor) {
+                                gcta_gemm_u8s8s32_kmajor_nt_rowmajor_beta(
+                                    rows, cols, K, A_strip, ldK, B_strip,
+                                    strip_base + c0, s_ld, beta,
+                                    scratch_A_f32_, scratch_B_f32_, scratch_C_f32_);
+                            } else {
+                                gcta_gemm_u8s8s32_kmajor_nt_beta(
+                                    rows, cols, K, A_strip, ldK, B_strip,
+                                    strip_base + static_cast<size_t>(c0) * s_ld, s_ld, beta,
+                                    scratch_A_f32_, scratch_B_f32_, scratch_C_f32_);
+                            }
+                        }
+                        if (is_rowmajor) {
+                            gcta_syrk_u8s8s32_lower_kmajor_nt_rowmajor_beta(
+                                rows, K, A_strip, ldK,
+                                strip_base + global_r0, s_ld, beta,
+                                scratch_A_f32_, scratch_B_f32_, scratch_C_f32_, cfg_.diag_block);
+                        } else {
+                            gcta_syrk_u8s8s32_lower_kmajor_nt_beta(
+                                rows, K, A_strip, ldK,
+                                strip_base + static_cast<size_t>(global_r0) * s_ld, s_ld, beta,
+                                scratch_A_f32_, scratch_C_f32_, cfg_.diag_block);
+                        }
                     }
                 }
             }
@@ -2607,6 +2685,47 @@ private:
         }
     }
 
+    void compute_f64_gemm_tile(
+        bool gpu_blk, bool row_major, int global_r0, int c0,
+        int rows, int cols, int K, int ldK, const int8_t* kmajor_base)
+    {
+        if (gpu_blk && gpu_session_.compute_f64_strip_gemm(
+                global_r0, c0, rows, cols, K, ldK, i32_tile_.data(), row_major ? cols : rows, row_major)) {
+            return;
+        }
+        const int8_t* const A_s = kmajor_base + static_cast<size_t>(global_r0) * ldK;
+        const int8_t* const B_s = kmajor_base + static_cast<size_t>(c0) * ldK;
+        if (row_major) {
+            gcta_gemm_u8s8s32_kmajor_nt_rowmajor_beta(
+                rows, cols, K, A_s, ldK, B_s, i32_tile_.data(), cols, 0,
+                scratch_A_f32_, scratch_B_f32_, scratch_C_f32_);
+        } else {
+            gcta_gemm_u8s8s32_kmajor_nt_beta(
+                rows, cols, K, A_s, ldK, B_s, i32_tile_.data(), rows, 0,
+                scratch_A_f32_, scratch_B_f32_, scratch_C_f32_);
+        }
+    }
+
+    void compute_f64_syrk_tile(
+        bool gpu_blk, bool row_major, int global_r0,
+        int rows, int K, int ldK, const int8_t* kmajor_base)
+    {
+        if (gpu_blk && gpu_session_.compute_f64_diag_syrk_lower(
+                global_r0, rows, K, ldK, i32_tile_.data(), rows, cfg_.diag_block, row_major)) {
+            return;
+        }
+        const int8_t* const A_s = kmajor_base + static_cast<size_t>(global_r0) * ldK;
+        if (row_major) {
+            gcta_syrk_u8s8s32_lower_kmajor_nt_rowmajor_beta(
+                rows, K, A_s, ldK, i32_tile_.data(), rows, 0,
+                scratch_A_f32_, scratch_B_f32_, scratch_C_f32_, cfg_.diag_block);
+        } else {
+            gcta_syrk_u8s8s32_lower_kmajor_nt_beta(
+                rows, K, A_s, ldK, i32_tile_.data(), rows, 0,
+                scratch_A_f32_, scratch_C_f32_, cfg_.diag_block);
+        }
+    }
+
     void accumulate_f64_strips(int K, int decode_rows, double S_mu2,
                                bool block_has_missing, bool first_accum,
                                int ldK, const int8_t* kmajor_base) {
@@ -2622,6 +2741,10 @@ private:
             const int max_c_blk = std::max(64, std::min(max_c_cap, static_cast<int>(max_tile_elems / static_cast<size_t>(std::max(1, std::min(H, tile_rows_))))));
             const size_t need_tile = static_cast<size_t>(std::min(H, tile_rows_)) * static_cast<size_t>(max_c_blk);
             if (i32_tile_.size() < need_tile) i32_tile_.resize(need_tile);
+            const bool gpu_blk = gcta_gpu::has_int8_imma() &&
+                                 gpu_session_.ensure_block_mode(
+                                     need_tile, static_cast<size_t>(decode_rows) * static_cast<size_t>(ldK), 0) &&
+                                 gpu_session_.upload_block_kmajor(K, decode_rows, ldK, kmajor_base);
 
             const int n_miss_cols = static_cast<int>(miss_markers_.size());
             std::vector<int> col_miss_b, col_miss_e, active_col_miss_kms;
@@ -2727,17 +2850,12 @@ private:
                 const int r0 = s * H;
                 const int rows = std::min(H, tile_rows_ - r0);
                 const int global_r0 = tile_rs_ + r0;
-                const int8_t* const A_strip = kmajor_base + static_cast<size_t>(global_r0) * ldK;
                 double* const strip_base = std::assume_aligned<64>(strips_f64_[static_cast<size_t>(s)]);
                 const int s_ld = strip_ld_[static_cast<size_t>(s)];
 
                 for (int c0 = 0; c0 < global_r0; c0 += max_c_blk) {
                     const int cols = std::min(max_c_blk, global_r0 - c0);
-                    gcta_gemm_u8s8s32_kmajor_nt_rowmajor_beta(
-                        rows, cols, K, A_strip, ldK,
-                        kmajor_base + static_cast<size_t>(c0) * ldK,
-                        i32_tile_.data(), cols, 0,
-                        scratch_A_f32_, scratch_B_f32_, scratch_C_f32_);
+                    compute_f64_gemm_tile(gpu_blk, /*row_major=*/true, global_r0, c0, rows, cols, K, ldK, kmajor_base);
                     prepare_col_missing(c0, c0 + cols);
                     #pragma omp parallel
                     {
@@ -2758,10 +2876,7 @@ private:
                 const int diag_blk = std::min(rows, max_c_blk);
                 for (int d0 = 0; d0 < rows; d0 += diag_blk) {
                     const int db = std::min(diag_blk, rows - d0);
-                    const int8_t* const A_d = kmajor_base + static_cast<size_t>(global_r0 + d0) * ldK;
-                    gcta_syrk_u8s8s32_lower_kmajor_nt_rowmajor_beta(
-                        db, K, A_d, ldK, i32_tile_.data(), db, 0,
-                        scratch_A_f32_, scratch_B_f32_, scratch_C_f32_, cfg_.diag_block);
+                    compute_f64_syrk_tile(gpu_blk, /*row_major=*/true, global_r0 + d0, db, K, ldK, kmajor_base);
                     prepare_col_missing(global_r0 + d0, global_r0 + d0 + db);
                     #pragma omp parallel
                     {
@@ -2779,11 +2894,8 @@ private:
                     }
                     const int rem = rows - (d0 + db);
                     if (rem > 0) {
-                        gcta_gemm_u8s8s32_kmajor_nt_rowmajor_beta(
-                            rem, db, K,
-                            kmajor_base + static_cast<size_t>(global_r0 + d0 + db) * ldK, ldK,
-                            A_d, i32_tile_.data(), db, 0,
-                            scratch_A_f32_, scratch_B_f32_, scratch_C_f32_);
+                        compute_f64_gemm_tile(gpu_blk, /*row_major=*/true, global_r0 + d0 + db, global_r0 + d0,
+                                              rem, db, K, ldK, kmajor_base);
                         #pragma omp parallel
                         {
                             uint8_t* const rflag = block_has_missing
@@ -2806,6 +2918,10 @@ private:
             const int max_tile_dim = std::min(H, std::max(1, grm_n_));
             const size_t need_tile = static_cast<size_t>(max_tile_dim) * static_cast<size_t>(max_tile_dim);
             if (i32_tile_.size() < need_tile) i32_tile_.resize(need_tile);
+            const bool gpu_blk = gcta_gpu::has_int8_imma() &&
+                                 gpu_session_.ensure_block_mode(
+                                     need_tile, static_cast<size_t>(decode_rows) * static_cast<size_t>(ldK), 0) &&
+                                 gpu_session_.upload_block_kmajor(K, decode_rows, ldK, kmajor_base);
 
             std::vector<int> row_miss_b, row_miss_e, active_row_miss_markers;
             if (block_has_missing) {
@@ -2896,7 +3012,6 @@ private:
                 const int r0 = s * H;
                 const int rows = std::min(H, tile_rows_ - r0);
                 const int global_r0 = tile_rs_ + r0;
-                const int8_t* const A_strip = kmajor_base + static_cast<size_t>(global_r0) * ldK;
                 double* const strip_base = std::assume_aligned<64>(strips_f64_[static_cast<size_t>(s)]);
                 const int s_ld = strip_ld_[static_cast<size_t>(s)];
 
@@ -2904,11 +3019,7 @@ private:
 
                 for (int c0 = 0; c0 < global_r0; c0 += H) {
                     const int cols = std::min(H, global_r0 - c0);
-                    gcta_gemm_u8s8s32_kmajor_nt_beta(
-                        rows, cols, K, A_strip, ldK,
-                        kmajor_base + static_cast<size_t>(c0) * ldK,
-                        i32_tile_.data(), rows, 0,
-                        scratch_A_f32_, scratch_B_f32_, scratch_C_f32_);
+                    compute_f64_gemm_tile(gpu_blk, /*row_major=*/false, global_r0, c0, rows, cols, K, ldK, kmajor_base);
 
                     #pragma omp parallel for schedule(static)
                     for (int c = 0; c < cols; ++c) {
@@ -2918,10 +3029,7 @@ private:
                     }
                 }
 
-                gcta_syrk_u8s8s32_lower_kmajor_nt_beta(
-                    rows, K, A_strip, ldK,
-                    i32_tile_.data(), rows, 0,
-                    scratch_A_f32_, scratch_C_f32_, cfg_.diag_block);
+                compute_f64_syrk_tile(gpu_blk, /*row_major=*/false, global_r0, rows, K, ldK, kmajor_base);
 
                 #pragma omp parallel
                 {
@@ -3871,6 +3979,9 @@ private:
     std::vector<int32_t*> strips_i32_;
     std::vector<double*> strips_f64_;
     std::vector<int> strip_ld_;
+    std::vector<size_t> cur_strip_offs_;
+    size_t cur_i32_elems_ = 0;
+    gcta_gpu::GrmInt8GpuSession gpu_session_;
     std::vector<std::pair<int, int>> N_pairs_;
     bool N_pairs_ready_ = false;
 

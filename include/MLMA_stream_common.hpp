@@ -561,25 +561,41 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
             // before optional AOCL pre-reordered Q buffers.
             const_cast<WoodburyMLMACache&>(wb).Uk_f.resize(0, 0);
         }
-        const bool do_reorder_q =
-            (tuning.reorder_q == MlmaReorderPolicy::On) ||
-            (tuning.reorder_q == MlmaReorderPolicy::Auto &&
-             should_auto_reorder_woodbury_uk(q_uk, total_m, block_size));
-        if (do_reorder_q) {
-            bool include_lo_refine = (tuning.reorder_q == MlmaReorderPolicy::On);
-            const uint64_t lo_bytes = static_cast<uint64_t>(estimate_quantized_woodbury_lo_reorder_bytes(q_uk));
-            if (tuning.reorder_q == MlmaReorderPolicy::Auto && lo_bytes > 0) {
-                const uint64_t hi_bytes = static_cast<uint64_t>(estimate_quantized_woodbury_reorder_bytes(q_uk));
-                const uint64_t avail = detect_available_memory_bytes();
-                constexpr uint64_t kLoHeadroomReserve = 4ULL << 30;
-                if (avail > kLoHeadroomReserve + hi_bytes + 2ULL * lo_bytes) {
-                    include_lo_refine = true;
+        if (gcta_gpu::has_int8_imma()) {
+            bool has_lo_tiles = false;
+            for (const auto& t : q_uk.tiles) {
+                if (t.has_lo_refine && t.Q_lo_refine) {
+                    has_lo_tiles = true;
+                    break;
                 }
             }
             const auto t_qr0 = prof ? Clock::now() : Clock::time_point{};
-            reorder_quantized_woodbury_uk(q_uk, include_lo_refine);
+            q_uk.gpu_cache = gcta_gpu::create_woodbury_gpu_cache(q_uk, has_lo_tiles);
             if (prof) {
                 prof->q_reorder_s += std::chrono::duration<double>(Clock::now() - t_qr0).count();
+            }
+        }
+        if (!q_uk.gpu_cache || !q_uk.gpu_cache->valid()) {
+            const bool do_reorder_q =
+                (tuning.reorder_q == MlmaReorderPolicy::On) ||
+                (tuning.reorder_q == MlmaReorderPolicy::Auto &&
+                 should_auto_reorder_woodbury_uk(q_uk, total_m, block_size));
+            if (do_reorder_q) {
+                bool include_lo_refine = (tuning.reorder_q == MlmaReorderPolicy::On);
+                const uint64_t lo_bytes = static_cast<uint64_t>(estimate_quantized_woodbury_lo_reorder_bytes(q_uk));
+                if (tuning.reorder_q == MlmaReorderPolicy::Auto && lo_bytes > 0) {
+                    const uint64_t hi_bytes = static_cast<uint64_t>(estimate_quantized_woodbury_reorder_bytes(q_uk));
+                    const uint64_t avail = detect_available_memory_bytes();
+                    constexpr uint64_t kLoHeadroomReserve = 4ULL << 30;
+                    if (avail > kLoHeadroomReserve + hi_bytes + 2ULL * lo_bytes) {
+                        include_lo_refine = true;
+                    }
+                }
+                const auto t_qr0 = prof ? Clock::now() : Clock::time_point{};
+                reorder_quantized_woodbury_uk(q_uk, include_lo_refine);
+                if (prof) {
+                    prof->q_reorder_s += std::chrono::duration<double>(Clock::now() - t_qr0).count();
+                }
             }
         }
         const size_t resolved_p_mb = resolve_mlma_p_budget_bytes(tuning.p_budget_mb, max_threads) >> 20;
@@ -589,8 +605,16 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
         }
         std::string reord_msg;
         if (q_uk.total_q_reordered_bytes() > 0) {
-            reord_msg = ", Q_reordered_mem=" + std::format("{:.3f}",
+            reord_msg += ", Q_reordered_mem=" + std::format("{:.3f}",
                 static_cast<double>(q_uk.total_q_reordered_bytes()) / (1024.0 * 1024.0 * 1024.0)) + " GiB";
+        }
+        if (q_uk.gpu_cache && q_uk.gpu_cache->valid()) {
+            reord_msg += ", Q_gpu_vram=" + std::format("{:.3f}",
+                static_cast<double>(q_uk.gpu_cache->vram_bytes()) / (1024.0 * 1024.0 * 1024.0)) + " GiB";
+            if (q_uk.gpu_cache->host_fallback_bytes() > 0) {
+                reord_msg += ", Q_gpu_host_overflow=" + std::format("{:.3f}",
+                    static_cast<double>(q_uk.gpu_cache->host_fallback_bytes()) / (1024.0 * 1024.0 * 1024.0)) + " GiB";
+            }
         }
         LOGGER << "Fast MLMA quantized Uk (" << fast_mlma_mode_name(fast_mlma)
                << (from_prebuilt ? ", direct/streamed" : "")
@@ -1071,9 +1095,14 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
                     for (int t = 0; t < m_new; ++t) {
                         const BlockCandMeta& m = block_cands[static_cast<size_t>(t)];
                         const size_t dst_c = static_cast<size_t>(base_c + t);
-                        std::memcpy(cand_G_buf.data() + dst_c * static_cast<size_t>(ldG),
+                        int8_t* const dst_col = cand_G_buf.data() + dst_c * static_cast<size_t>(ldG);
+                        std::memcpy(dst_col,
                                     G_block_i8.get() + static_cast<size_t>(m.col_in_g) * static_cast<size_t>(ldG),
                                     static_cast<size_t>(n));
+                        const int n_pad16 = (n + 15) & ~15;
+                        if (n_pad16 > n && ldG >= n_pad16) {
+                            std::memset(dst_col + n, 0, static_cast<size_t>(n_pad16 - n));
+                        }
                         cand_blk_idx[dst_c] = blk_id;
                         cand_local_j[dst_c] = m.orig_j;
                         cand_mu[dst_c]      = m.mu;

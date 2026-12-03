@@ -35,6 +35,7 @@
 #include <omp.h>
 
 #include "chunked_grm_matvec.hpp"
+#include "gpu_cublaslt.hpp"
 #include "mem.hpp"
 #include "Pheno.h"
 #include "async_seq_io.hpp"
@@ -1045,7 +1046,8 @@ public:
         int col_chunk,
         double* trace_K_out,
         double* trace_K2_out,
-        gcta_chunked::MatvecStats* stats) const;
+        gcta_chunked::MatvecStats* stats,
+        bool x_16_is_fp16 = false) const;
 
     // Release cached row-band and tile-scratch buffers immediately (safe to reuse later).
     void release_buffers() const noexcept {
@@ -2068,7 +2070,8 @@ inline ChunkedGrmHandle make_chunked_grm_reader(
                                                    double* tr_K, double* tr_K2,
                                                    gcta_chunked::MatvecStats* stats) {
             file->symm_large_k_stream(X_ptr, ldX, X_bf16_pre, cols, Y_ptr, ldY,
-                                      use_bf16, band_rows, col_chunk, tr_K, tr_K2, stats);
+                                      use_bf16, band_rows, col_chunk, tr_K, tr_K2, stats,
+                                      gcta_cpu_detail::prepacked_16_is_fp16_tls());
         };
     }
 
@@ -2231,7 +2234,8 @@ public:
                       int col_chunk = 0,
                       double* trace_K_out = nullptr,
                       double* trace_K2_out = nullptr,
-                      gcta_chunked::MatvecStats* stats = nullptr) const;
+                      gcta_chunked::MatvecStats* stats = nullptr,
+                      bool x_16_is_fp16 = false) const;
 
     // Legacy non-transposed float32 tile (shape (re-rs) x (ce-cs)).
     Eigen::Ref<const Eigen::MatrixXf> read_tile_f32(int rs, int re, int cs, int ce) const {
@@ -2980,21 +2984,33 @@ inline void PackedGrmFp16::symm_f32_fused(
 
 namespace detail {
 
-template <typename Elem>
+template <typename Elem, bool RawFp16 = false>
 inline Elem symm_large_k_diag_elem(float v) noexcept {
     if constexpr (std::is_same_v<Elem, uint16_t>) {
-        uint16_t b = 0;
-        gcta_f32_to_bf16_rne(&v, &b, 1);
-        return b;
+        if constexpr (RawFp16) {
+            const GrmFp16 d = f32_to_fp16(v);
+            uint16_t bits = 0;
+            std::memcpy(&bits, &d, sizeof(bits));
+            return bits;
+        } else {
+            uint16_t b = 0;
+            gcta_f32_to_bf16_rne(&v, &b, 1);
+            return b;
+        }
     } else {
         return v;
     }
 }
 
-template <typename Elem>
+template <typename Elem, bool RawFp16 = false>
 inline void unpack_fp16_row_strip(const GrmFp16* src, Elem* dst, size_t n) noexcept {
     if constexpr (std::is_same_v<Elem, uint16_t>) {
-        fp16_to_bf16_rne_vec(src, dst, n);
+        if constexpr (RawFp16) {
+            static_assert(sizeof(GrmFp16) == sizeof(uint16_t));
+            if (n > 0) std::memcpy(dst, src, n * sizeof(uint16_t));
+        } else {
+            fp16_to_bf16_rne_vec(src, dst, n);
+        }
     } else {
         #pragma omp simd
         for (size_t lq = 0; lq < n; ++lq) {
@@ -3003,7 +3019,7 @@ inline void unpack_fp16_row_strip(const GrmFp16* src, Elem* dst, size_t n) noexc
     }
 }
 
-template <typename Elem>
+template <typename Elem, bool RawFp16 = false>
 inline void unpack_diag_tile_symmetric(
     const GrmFp16* packed_base,
     const float* diag_ptr,
@@ -3011,37 +3027,32 @@ inline void unpack_diag_tile_symmetric(
     int rows_i,
     Elem* T,
     gcta_blas_int ldD,
-    size_t base_elem_offset = 0) noexcept
+    size_t base_elem_offset = 0,
+    int unpack_nt = 0) noexcept
 {
     constexpr int kB = 64;
     const int nblk = (rows_i + kB - 1) / kB;
     const int total_upper = nblk * (nblk + 1) / 2;
-    #pragma omp parallel for schedule(static) if (rows_i >= 128)
+    const int eff_nt = (unpack_nt > 0) ? unpack_nt : std::max(1, omp_get_max_threads());
+    #pragma omp parallel for num_threads(eff_nt) schedule(static) if (rows_i >= 128)
     for (int idx = 0; idx < total_upper; ++idx) {
         int bj = static_cast<int>((std::sqrt(8.0 * static_cast<double>(idx) + 1.0) - 1.0) * 0.5);
         while ((bj + 1) * (bj + 2) / 2 <= idx) ++bj;
         while (bj * (bj + 1) / 2 > idx) --bj;
         const int bi = idx - bj * (bj + 1) / 2;
 
-        const int r0 = bi * kB;
-        const int r1 = std::min(rows_i, r0 + kB);
-        const int rlen = r1 - r0;
-        const int c0 = bj * kB;
-        const int c1 = std::min(rows_i, c0 + kB);
-        const int clen = c1 - c0;
+        const int r0 = bi * kB, rlen = std::min(rows_i, r0 + kB) - r0;
+        const int c0 = bj * kB, clen = std::min(rows_i, c0 + kB) - c0;
 
         if (bi < bj) {
             alignas(64) Elem blk[kB][kB + 4];
             for (int dc = 0; dc < clen; ++dc) {
-                const int c = c0 + dc;
-                const int gi = rs + c;
+                const int c = c0 + dc, gi = rs + c;
                 const GrmFp16* __restrict__ src =
                     packed_base + (static_cast<size_t>(gi) * (gi + 1) / 2 - base_elem_offset) + (rs + r0);
                 Elem* __restrict__ dst_col = T + r0 + static_cast<size_t>(c) * static_cast<size_t>(ldD);
-                unpack_fp16_row_strip(src, dst_col, static_cast<size_t>(rlen));
-                for (int dr = 0; dr < rlen; ++dr) {
-                    blk[dr][dc] = dst_col[dr];
-                }
+                unpack_fp16_row_strip<Elem, RawFp16>(src, dst_col, static_cast<size_t>(rlen));
+                for (int dr = 0; dr < rlen; ++dr) blk[dr][dc] = dst_col[dr];
             }
             for (int dr = 0; dr < rlen; ++dr) {
                 std::memcpy(T + c0 + static_cast<size_t>(r0 + dr) * static_cast<size_t>(ldD),
@@ -3049,20 +3060,170 @@ inline void unpack_diag_tile_symmetric(
             }
         } else {
             for (int dc = 0; dc < clen; ++dc) {
-                const int c = c0 + dc;
-                const int gi = rs + c;
+                const int c = c0 + dc, gi = rs + c;
                 const GrmFp16* __restrict__ src =
                     packed_base + (static_cast<size_t>(gi) * (gi + 1) / 2 - base_elem_offset) + (rs + c0);
                 Elem* __restrict__ dst_col = T + c0 + static_cast<size_t>(c) * static_cast<size_t>(ldD);
-                if (dc > 0) {
-                    unpack_fp16_row_strip(src, dst_col, static_cast<size_t>(dc));
-                }
-                dst_col[dc] = symm_large_k_diag_elem<Elem>(diag_ptr[gi]);
+                if (dc > 0) unpack_fp16_row_strip<Elem, RawFp16>(src, dst_col, static_cast<size_t>(dc));
+                dst_col[dc] = symm_large_k_diag_elem<Elem, RawFp16>(diag_ptr[gi]);
                 for (int dr = 0; dr < dc; ++dr) {
                     T[c + static_cast<size_t>(c0 + dr) * static_cast<size_t>(ldD)] = dst_col[dr];
                 }
             }
         }
+    }
+}
+
+template <typename BeginSweepFn, typename AcquireBandFn, typename ReleaseBandFn>
+inline void run_fp16_grm_symm_large_k(
+    int n,
+    const float* diag_ptr,
+    const float* X_ptr, gcta_blas_int ldX,
+    const uint16_t* X_bf16_pre,
+    int cols,
+    float* Y_ptr, gcta_blas_int ldY,
+    bool use_bf16,
+    int band_rows,
+    int col_chunk,
+    bool require_single_panel,
+    AlignedRawBuffer<uint16_t, 64>& scratch16,
+    AlignedRawBuffer<float, 64>& scratch32,
+    gcta_chunked::MatvecStats* stats,
+    BeginSweepFn&& begin_bands_fn,
+    AcquireBandFn&& acquire_band_fn,
+    ReleaseBandFn&& release_band_fn,
+    bool x_16_is_fp16 = false)
+{
+    using Clock = std::chrono::steady_clock;
+    if (n <= 0 || cols <= 0) return;
+
+    const gcta_chunked::MatvecStats stats_init = stats ? *stats : gcta_chunked::MatvecStats{};
+    const int min_tile = std::min(64, n);
+
+    for (bool allow_gpu : {gcta_gpu::has_fp16_hmma(), false}) {
+        const int auto_H = allow_gpu ? 4096 : ((n >= 32768 && cols >= 2048) ? 16384 : 8192);
+        const int H = std::clamp(band_rows > 0 ? band_rows : auto_H, min_tile, n);
+        int C = col_chunk;
+        if (C <= 0) {
+            if (allow_gpu) {
+                C = 4096;
+            } else {
+                const size_t elem_b = use_bf16 ? sizeof(uint16_t) : sizeof(float);
+                const size_t max_elems = ((use_bf16 ? 1ULL : 2ULL) << 30) / elem_b;
+                C = static_cast<int>(std::clamp<size_t>(
+                    (max_elems / static_cast<size_t>(H)) & ~size_t(63), 4096, 65536));
+            }
+        }
+        C = std::clamp(C, min_tile, n);
+
+        auto pad_ld = [&](int dim) noexcept -> int {
+            if (allow_gpu) {
+                int p = ((dim + 15) / 16) * 16;
+                if ((p & 1023) == 0) p += 16;
+                return std::max(dim, p);
+            }
+            return use_bf16 ? (((dim & 2047) == 0) ? (dim + 32) : dim)
+                            : (((dim & 1023) == 0) ? (dim + 16) : dim);
+        };
+
+        std::vector<int> bands;
+        for (int rs = 0; rs < n; rs += H) bands.push_back(rs);
+        bands.push_back(n);
+        int max_rows = 1;
+        for (size_t b = 0; b + 1 < bands.size(); ++b) {
+            max_rows = std::max(max_rows, bands[b + 1] - bands[b]);
+        }
+        const int max_c = std::min(n, C);
+        const size_t pad_cap = allow_gpu ? 31ULL : (use_bf16 ? 32ULL : 16ULL);
+        const size_t max_ld_c = static_cast<size_t>(max_c) + pad_cap;
+        const size_t max_ld_r = static_cast<size_t>(max_rows) + pad_cap;
+        const size_t need_elems = std::max(
+            max_ld_c * static_cast<size_t>(max_rows),
+            max_ld_r * static_cast<size_t>(max_rows));
+
+        gcta_chunked::SymmTileBackend exec;
+        const int panel_cols = exec.init(
+            use_bf16, n, cols, need_elems, allow_gpu, require_single_panel, &scratch16, &scratch32);
+        if (allow_gpu && !exec.is_gpu()) continue;
+        if (panel_cols <= 0) continue;
+
+        auto [actual_bands, unpack_nt] = begin_bands_fn(H);
+        const int num_bands = static_cast<int>(actual_bands.size()) - 1;
+
+        bool ok = true;
+        for (int c0 = 0; c0 < cols && ok; c0 += panel_cols) {
+            const int cur_cols = std::min(panel_cols, cols - c0);
+            if (!exec.begin_panel(c0, cur_cols, X_ptr, ldX, X_bf16_pre, Y_ptr, ldY, x_16_is_fp16)) { ok = false; break; }
+            int slot = 0;
+            for (int b = 0; b < num_bands && ok; ++b) {
+                const int rs = actual_bands[static_cast<size_t>(b)];
+                const int re = actual_bands[static_cast<size_t>(b + 1)];
+                const int rows_i = re - rs;
+                const auto band_view = acquire_band_fn(b, rs, re);
+                const GrmFp16* const band_base = band_view.first;
+                const size_t band_elem_lo = band_view.second;
+
+                for (int cs = 0; cs < rs && ok; cs += C) {
+                    const int cols_j = std::min(rs, cs + C) - cs;
+                    const gcta_blas_int ldT = static_cast<gcta_blas_int>(pad_ld(cols_j));
+                    void* host_slot = exec.acquire_slot(slot);
+                    if (!host_slot) { ok = false; break; }
+
+                    const auto t_u0 = stats ? Clock::now() : Clock::time_point{};
+                    #pragma omp parallel for num_threads(unpack_nt) schedule(static) if (static_cast<size_t>(rows_i) * static_cast<size_t>(cols_j) >= 16384)
+                    for (int lp = 0; lp < rows_i; ++lp) {
+                        const int gi = rs + lp;
+                        const GrmFp16* __restrict__ src =
+                            band_base + (static_cast<size_t>(gi) * (gi + 1) / 2ULL - band_elem_lo) + cs;
+                        if (exec.is_fp16()) {
+                            unpack_fp16_row_strip<uint16_t, true>(src, static_cast<uint16_t*>(host_slot) + static_cast<size_t>(lp) * ldT, cols_j);
+                        } else if (exec.is_16bit()) {
+                            unpack_fp16_row_strip<uint16_t, false>(src, static_cast<uint16_t*>(host_slot) + static_cast<size_t>(lp) * ldT, cols_j);
+                        } else {
+                            unpack_fp16_row_strip<float>(src, static_cast<float*>(host_slot) + static_cast<size_t>(lp) * ldT, cols_j);
+                        }
+                    }
+                    const auto t_g0 = stats ? Clock::now() : Clock::time_point{};
+                    if (stats) stats->unpack_s += std::chrono::duration<double>(t_g0 - t_u0).count();
+                    if (!exec.submit_offdiag(slot, cols_j, rows_i, static_cast<int>(ldT), rs, cs, true)) { ok = false; break; }
+                    if (stats) {
+                        stats->gemm_s += std::chrono::duration<double>(Clock::now() - t_g0).count();
+                        stats->tiles += 1;
+                        stats->gemm_calls += 2;
+                    }
+                    slot ^= 1;
+                }
+                if (!ok) { release_band_fn(b); break; }
+
+                const gcta_blas_int ldD = static_cast<gcta_blas_int>(pad_ld(rows_i));
+                void* host_slot = exec.acquire_slot(slot);
+                if (!host_slot) { release_band_fn(b); ok = false; break; }
+                const auto t_u0 = stats ? Clock::now() : Clock::time_point{};
+                if (exec.is_fp16()) {
+                    unpack_diag_tile_symmetric<uint16_t, true>(band_base, diag_ptr, rs, rows_i, static_cast<uint16_t*>(host_slot), ldD, band_elem_lo, unpack_nt);
+                } else if (exec.is_16bit()) {
+                    unpack_diag_tile_symmetric<uint16_t, false>(band_base, diag_ptr, rs, rows_i, static_cast<uint16_t*>(host_slot), ldD, band_elem_lo, unpack_nt);
+                } else {
+                    unpack_diag_tile_symmetric<float>(band_base, diag_ptr, rs, rows_i, static_cast<float*>(host_slot), ldD, band_elem_lo, unpack_nt);
+                }
+                const auto t_g0 = stats ? Clock::now() : Clock::time_point{};
+                if (stats) stats->unpack_s += std::chrono::duration<double>(t_g0 - t_u0).count();
+                if (!exec.submit_diag(slot, rows_i, static_cast<int>(ldD), rs)) { ok = false; }
+                if (stats) {
+                    stats->gemm_s += std::chrono::duration<double>(Clock::now() - t_g0).count();
+                    stats->tiles += 1;
+                    stats->gemm_calls += 1;
+                }
+                slot ^= 1;
+                release_band_fn(b);
+            }
+            if (ok && !exec.finish_panel(c0, cur_cols, Y_ptr, ldY)) ok = false;
+        }
+        if (ok) return;
+        exec.release();
+        if (stats) *stats = stats_init;
+        gcta_chunked::detail::parallel_zero_colmajor(Y_ptr, ldY, n, cols);
+        if (!allow_gpu) break;
     }
 }
 
@@ -3078,177 +3239,30 @@ inline void PackedGrmFp16::symm_large_k(
     int col_chunk,
     double* trace_K_out,
     double* trace_K2_out,
-    gcta_chunked::MatvecStats* stats) const
+    gcta_chunked::MatvecStats* stats,
+    bool x_16_is_fp16) const
 {
-    using Clock = std::chrono::steady_clock;
     if (trace_K_out) *trace_K_out = trace_K_;
     if (trace_K2_out) *trace_K2_out = trace_K2_;
     if (n_ <= 0 || cols <= 0) return;
 
     gcta_chunked::detail::parallel_zero_colmajor(Y_ptr, ldY, n_, cols);
+    if (use_bf16) strip_scratch_f32_.reset(); else strip_scratch_bf16_.reset();
+    const int unpack_nt = std::max(1, omp_get_max_threads());
 
-    AlignedRawBuffer<uint16_t, 64> X_bf16_local;
-    const uint16_t* X_bf16_ptr = X_bf16_pre;
-    if (use_bf16) {
-        strip_scratch_f32_.reset();
-        if (X_bf16_ptr == nullptr) {
-            X_bf16_local.resize(static_cast<size_t>(n_) * static_cast<size_t>(cols));
-            gcta_chunked::detail::convert_colmajor_f32_to_bf16(
-                X_ptr, ldX, X_bf16_local.data(),
-                static_cast<gcta_blas_int>(n_), static_cast<gcta_blas_int>(cols));
-            X_bf16_ptr = X_bf16_local.data();
-        }
-    } else {
-        strip_scratch_bf16_.reset();
-    }
-
-    const int auto_H = (n_ >= 32768 && cols >= 2048) ? 16384 : 8192;
-    const int H = std::clamp(band_rows > 0 ? band_rows : auto_H, 64, n_);
-    const size_t elem_b = use_bf16 ? sizeof(uint16_t) : sizeof(float);
-    const size_t max_elems = ((use_bf16 ? 1ULL : 2ULL) << 30) / elem_b;
-    int C = (col_chunk > 0)
-        ? col_chunk
-        : static_cast<int>(std::clamp<size_t>(
-              (max_elems / static_cast<size_t>(H)) & ~size_t(63), 4096, 65536));
-    C = std::max(64, std::min(n_, C));
-
-    auto pad_ld = [&](int dim) noexcept -> int {
-        if (use_bf16) {
-            return ((dim & 2047) == 0) ? (dim + 32) : dim;
-        }
-        return ((dim & 1023) == 0) ? (dim + 16) : dim;
-    };
-
-    const int max_cols_j = std::min(n_, C);
-    const int max_rows_i = std::min(n_, H);
-    const size_t need_elems = std::max(
-        static_cast<size_t>(pad_ld(max_cols_j)) * static_cast<size_t>(max_rows_i),
-        static_cast<size_t>(pad_ld(max_rows_i)) * static_cast<size_t>(max_rows_i));
-
-    if (use_bf16) {
-        if (strip_scratch_bf16_.size() < need_elems) strip_scratch_bf16_.resize(need_elems);
-    } else {
-        if (strip_scratch_f32_.size() < need_elems) strip_scratch_f32_.resize(need_elems);
-    }
-
-    const GrmFp16* const packed_base = packed_.get();
-    const float* const diag_ptr = diag_f32_.data();
-    const gcta_blas_int ldX_bf16 = static_cast<gcta_blas_int>(n_);
-
-    for (int rs = 0; rs < n_; rs += H) {
-        const int re = std::min(n_, rs + H);
-        const int rows_i = re - rs;
-
-        // Strictly off-diagonal column chunks [cs, ce) with ce <= rs
-        for (int cs = 0; cs < rs; cs += C) {
-            const int ce = std::min(rs, cs + C);
-            const int cols_j = ce - cs;
-            const gcta_blas_int ldT = static_cast<gcta_blas_int>(pad_ld(cols_j));
-
-            const auto t_u0 = stats ? Clock::now() : Clock::time_point{};
-            if (use_bf16) {
-                uint16_t* const T_bf16 = strip_scratch_bf16_.data();
-                #pragma omp parallel for schedule(static) if (static_cast<size_t>(rows_i) * static_cast<size_t>(cols_j) >= 16384)
-                for (int lp = 0; lp < rows_i; ++lp) {
-                    const int gi = rs + lp;
-                    const GrmFp16* __restrict__ src =
-                        packed_base + static_cast<size_t>(gi) * (gi + 1) / 2 + cs;
-                    uint16_t* __restrict__ dst = T_bf16 + static_cast<size_t>(lp) * static_cast<size_t>(ldT);
-                    detail::fp16_to_bf16_rne_vec(src, dst, static_cast<size_t>(cols_j));
-                }
-            } else {
-                float* const T_f32 = strip_scratch_f32_.data();
-                #pragma omp parallel for schedule(static) if (static_cast<size_t>(rows_i) * static_cast<size_t>(cols_j) >= 16384)
-                for (int lp = 0; lp < rows_i; ++lp) {
-                    const int gi = rs + lp;
-                    const GrmFp16* __restrict__ src =
-                        packed_base + static_cast<size_t>(gi) * (gi + 1) / 2 + cs;
-                    float* __restrict__ dst = T_f32 + static_cast<size_t>(lp) * static_cast<size_t>(ldT);
-                    #pragma omp simd
-                    for (int lq = 0; lq < cols_j; ++lq) {
-                        dst[lq] = fp16_to_f32(src[lq]);
-                    }
-                }
-            }
-            const auto t_g0 = stats ? Clock::now() : Clock::time_point{};
-            if (stats) {
-                stats->unpack_s += std::chrono::duration<double>(t_g0 - t_u0).count();
-            }
-
-            if (use_bf16) {
-                const uint16_t* const T_bf16 = strip_scratch_bf16_.data();
-                gcta_gemm_bf16bf16f32_colmajor(
-                    'T', 'N',
-                    static_cast<gcta_blas_int>(rows_i), static_cast<gcta_blas_int>(cols),
-                    static_cast<gcta_blas_int>(cols_j),
-                    1.0f, T_bf16, ldT,
-                    X_bf16_ptr + cs, ldX_bf16,
-                    1.0f, Y_ptr + rs, ldY);
-                gcta_gemm_bf16bf16f32_colmajor(
-                    'N', 'N',
-                    static_cast<gcta_blas_int>(cols_j), static_cast<gcta_blas_int>(cols),
-                    static_cast<gcta_blas_int>(rows_i),
-                    1.0f, T_bf16, ldT,
-                    X_bf16_ptr + rs, ldX_bf16,
-                    1.0f, Y_ptr + cs, ldY);
-            } else {
-                const float* const T_f32 = strip_scratch_f32_.data();
-                cblas_sgemm(CblasColMajor, CblasTrans, CblasNoTrans,
-                            static_cast<gcta_blas_int>(rows_i), static_cast<gcta_blas_int>(cols),
-                            static_cast<gcta_blas_int>(cols_j),
-                            1.0f, T_f32, ldT,
-                            X_ptr + cs, ldX,
-                            1.0f, Y_ptr + rs, ldY);
-                cblas_sgemm(CblasColMajor, CblasNoTrans, CblasNoTrans,
-                            static_cast<gcta_blas_int>(cols_j), static_cast<gcta_blas_int>(cols),
-                            static_cast<gcta_blas_int>(rows_i),
-                            1.0f, T_f32, ldT,
-                            X_ptr + rs, ldX,
-                            1.0f, Y_ptr + cs, ldY);
-            }
-            if (stats) {
-                stats->gemm_s += std::chrono::duration<double>(Clock::now() - t_g0).count();
-                stats->tiles += 1;
-                stats->gemm_calls += 2;
-            }
-        }
-
-        // Diagonal square tile [rs, re) x [rs, re)
-        const gcta_blas_int ldD = static_cast<gcta_blas_int>(pad_ld(rows_i));
-        const auto t_u0 = stats ? Clock::now() : Clock::time_point{};
-        if (use_bf16) {
-            detail::unpack_diag_tile_symmetric(
-                packed_base, diag_ptr, rs, rows_i, strip_scratch_bf16_.data(), ldD);
-        } else {
-            detail::unpack_diag_tile_symmetric(
-                packed_base, diag_ptr, rs, rows_i, strip_scratch_f32_.data(), ldD);
-        }
-        const auto t_g0 = stats ? Clock::now() : Clock::time_point{};
-        if (stats) {
-            stats->unpack_s += std::chrono::duration<double>(t_g0 - t_u0).count();
-        }
-        if (use_bf16) {
-            gcta_gemm_bf16bf16f32_colmajor(
-                'N', 'N',
-                static_cast<gcta_blas_int>(rows_i), static_cast<gcta_blas_int>(cols),
-                static_cast<gcta_blas_int>(rows_i),
-                1.0f, strip_scratch_bf16_.data(), ldD,
-                X_bf16_ptr + rs, ldX_bf16,
-                1.0f, Y_ptr + rs, ldY);
-        } else {
-            cblas_sgemm(CblasColMajor, CblasNoTrans, CblasNoTrans,
-                        static_cast<gcta_blas_int>(rows_i), static_cast<gcta_blas_int>(cols),
-                        static_cast<gcta_blas_int>(rows_i),
-                        1.0f, strip_scratch_f32_.data(), ldD,
-                        X_ptr + rs, ldX,
-                        1.0f, Y_ptr + rs, ldY);
-        }
-        if (stats) {
-            stats->gemm_s += std::chrono::duration<double>(Clock::now() - t_g0).count();
-            stats->tiles += 1;
-            stats->gemm_calls += 1;
-        }
-    }
+    detail::run_fp16_grm_symm_large_k(
+        n_, diag_f32_.data(), X_ptr, ldX, X_bf16_pre, cols, Y_ptr, ldY,
+        use_bf16, band_rows, col_chunk, /*require_single_panel=*/false,
+        strip_scratch_bf16_, strip_scratch_f32_, stats,
+        [&](int H) {
+            std::vector<int> bands;
+            for (int rs = 0; rs < n_; rs += H) bands.push_back(rs);
+            bands.push_back(n_);
+            return std::make_pair(std::move(bands), unpack_nt);
+        },
+        [&](int, int, int) { return std::make_pair(packed_.get(), size_t{0}); },
+        [](int) {},
+        x_16_is_fp16);
 }
 
 struct PackedGrmFp16Handle {
@@ -3522,202 +3536,49 @@ inline void ChunkedGrmReader::symm_large_k_stream(
     int col_chunk,
     double* trace_K_out,
     double* trace_K2_out,
-    gcta_chunked::MatvecStats* stats) const
+    gcta_chunked::MatvecStats* stats,
+    bool x_16_is_fp16) const
 {
     if (!is_fp16_ || !kp_is_identity_) {
         throw std::runtime_error("symm_large_k_stream requires identity-order .grm.f16.");
     }
-    using Clock = std::chrono::steady_clock;
     if (trace_K_out)  *trace_K_out  = f16_hdr_.trace_K;
     if (trace_K2_out) *trace_K2_out = f16_hdr_.trace_K2;
     const int n = static_cast<int>(kp_.size());
     if (n <= 0 || cols <= 0) return;
 
     gcta_chunked::detail::parallel_zero_colmajor(Y_ptr, ldY, n, cols);
+    if (use_bf16) strip_scratch_f32_.reset(); else strip_scratch_bf16_.reset();
 
-    AlignedRawBuffer<uint16_t, 64> X_bf16_local;
-    const uint16_t* X_bf16_ptr = X_bf16_pre;
-    if (use_bf16) {
-        strip_scratch_f32_.reset();
-        if (X_bf16_ptr == nullptr) {
-            X_bf16_local.resize(static_cast<size_t>(n) * static_cast<size_t>(cols));
-            gcta_chunked::detail::convert_colmajor_f32_to_bf16(
-                X_ptr, ldX, X_bf16_local.data(),
-                static_cast<gcta_blas_int>(n), static_cast<gcta_blas_int>(cols));
-            X_bf16_ptr = X_bf16_local.data();
-        }
-    } else {
-        strip_scratch_bf16_.reset();
-    }
-
-    const int auto_H = (n >= 32768 && cols >= 2048) ? 16384 : 8192;
-    const int H = std::clamp(band_rows > 0 ? band_rows : auto_H, 64, n);
-    const size_t elem_b = use_bf16 ? sizeof(uint16_t) : sizeof(float);
-    const size_t max_elems = ((use_bf16 ? 1ULL : 2ULL) << 30) / elem_b;
-    int C = (col_chunk > 0)
-        ? col_chunk
-        : static_cast<int>(std::clamp<size_t>(
-              (max_elems / static_cast<size_t>(H)) & ~size_t(63), 4096, 65536));
-    C = std::max(64, std::min(n, C));
-
-    const std::vector<int> bands = compute_row_bands(H);
-    const int num_bands = static_cast<int>(bands.size()) - 1;
-    auto sweep = begin_sweep(bands);
-    const int bg_readers = (direct_fd_ >= 0) ? read_cfg_.read_threads : 1;
-    const int unpack_nt = sweep
-        ? std::max(1, omp_get_max_threads() - bg_readers)
-        : std::max(1, omp_get_max_threads());
-
-    auto pad_ld = [&](int dim) noexcept -> int {
-        if (use_bf16) {
-            return ((dim & 2047) == 0) ? (dim + 32) : dim;
-        }
-        return ((dim & 1023) == 0) ? (dim + 16) : dim;
-    };
-
-    int max_band_rows = 1;
-    for (int b = 0; b < num_bands; ++b) {
-        max_band_rows = std::max(max_band_rows, bands[static_cast<size_t>(b + 1)] - bands[static_cast<size_t>(b)]);
-    }
-    const int max_cols_j = std::min(n, C);
-    const size_t need_elems = std::max(
-        static_cast<size_t>(pad_ld(max_cols_j)) * static_cast<size_t>(max_band_rows),
-        static_cast<size_t>(pad_ld(max_band_rows)) * static_cast<size_t>(max_band_rows));
-
-    if (use_bf16) {
-        if (strip_scratch_bf16_.size() < need_elems) strip_scratch_bf16_.resize(need_elems);
-    } else {
-        if (strip_scratch_f32_.size() < need_elems) strip_scratch_f32_.resize(need_elems);
-    }
-
-    const float* const diag_ptr = diag_f32_.data();
-    const gcta_blas_int ldX_bf16 = static_cast<gcta_blas_int>(n);
-
-    for (int b = 0; b < num_bands; ++b) {
-        const int rs = bands[static_cast<size_t>(b)];
-        const int re = bands[static_cast<size_t>(b + 1)];
-        const int rows_i = re - rs;
-
-        if (sweep) {
-            sweep->acquire(b);
-        } else {
-            load_band_exact_into_slot(0, rs, re);
-            active_buf_ = 0;
-        }
-        const int slot = active_buf_;
-        const GrmFp16* const band_base = reinterpret_cast<const GrmFp16*>(band_data(slot));
-        const size_t band_elem_lo = static_cast<size_t>(band_lo_[static_cast<size_t>(slot)]) *
-                                    (band_lo_[static_cast<size_t>(slot)] + 1) / 2ULL;
-
-        for (int cs = 0; cs < rs; cs += C) {
-            const int ce = std::min(rs, cs + C);
-            const int cols_j = ce - cs;
-            const gcta_blas_int ldT = static_cast<gcta_blas_int>(pad_ld(cols_j));
-
-            const auto t_u0 = stats ? Clock::now() : Clock::time_point{};
-            if (use_bf16) {
-                uint16_t* const T_bf16 = strip_scratch_bf16_.data();
-                #pragma omp parallel for num_threads(unpack_nt) schedule(static) if (static_cast<size_t>(rows_i) * static_cast<size_t>(cols_j) >= 16384)
-                for (int lp = 0; lp < rows_i; ++lp) {
-                    const int gi = rs + lp;
-                    const GrmFp16* __restrict__ src =
-                        band_base + (static_cast<size_t>(gi) * (gi + 1) / 2ULL - band_elem_lo) + cs;
-                    uint16_t* __restrict__ dst = T_bf16 + static_cast<size_t>(lp) * static_cast<size_t>(ldT);
-                    detail::fp16_to_bf16_rne_vec(src, dst, static_cast<size_t>(cols_j));
-                }
+    std::unique_ptr<gcta_chunked::TileSweep> sweep;
+    detail::run_fp16_grm_symm_large_k(
+        n, diag_f32_.data(), X_ptr, ldX, X_bf16_pre, cols, Y_ptr, ldY,
+        use_bf16, band_rows, col_chunk, /*require_single_panel=*/true,
+        strip_scratch_bf16_, strip_scratch_f32_, stats,
+        [&](int H) {
+            std::vector<int> bands = compute_row_bands(H);
+            sweep = begin_sweep(bands);
+            const int bg_readers = (direct_fd_ >= 0) ? read_cfg_.read_threads : 1;
+            const int unpack_nt = sweep
+                ? std::max(1, omp_get_max_threads() - bg_readers)
+                : std::max(1, omp_get_max_threads());
+            return std::make_pair(std::move(bands), unpack_nt);
+        },
+        [&](int b, int rs, int re) {
+            if (sweep) {
+                sweep->acquire(b);
             } else {
-                float* const T_f32 = strip_scratch_f32_.data();
-                #pragma omp parallel for num_threads(unpack_nt) schedule(static) if (static_cast<size_t>(rows_i) * static_cast<size_t>(cols_j) >= 16384)
-                for (int lp = 0; lp < rows_i; ++lp) {
-                    const int gi = rs + lp;
-                    const GrmFp16* __restrict__ src =
-                        band_base + (static_cast<size_t>(gi) * (gi + 1) / 2ULL - band_elem_lo) + cs;
-                    float* __restrict__ dst = T_f32 + static_cast<size_t>(lp) * static_cast<size_t>(ldT);
-                    #pragma omp simd
-                    for (int lq = 0; lq < cols_j; ++lq) {
-                        dst[lq] = fp16_to_f32(src[lq]);
-                    }
-                }
+                load_band_exact_into_slot(0, rs, re);
+                active_buf_ = 0;
             }
-            const auto t_g0 = stats ? Clock::now() : Clock::time_point{};
-            if (stats) {
-                stats->unpack_s += std::chrono::duration<double>(t_g0 - t_u0).count();
-            }
-
-            if (use_bf16) {
-                const uint16_t* const T_bf16 = strip_scratch_bf16_.data();
-                gcta_gemm_bf16bf16f32_colmajor(
-                    'T', 'N',
-                    static_cast<gcta_blas_int>(rows_i), static_cast<gcta_blas_int>(cols),
-                    static_cast<gcta_blas_int>(cols_j),
-                    1.0f, T_bf16, ldT,
-                    X_bf16_ptr + cs, ldX_bf16,
-                    1.0f, Y_ptr + rs, ldY);
-                gcta_gemm_bf16bf16f32_colmajor(
-                    'N', 'N',
-                    static_cast<gcta_blas_int>(cols_j), static_cast<gcta_blas_int>(cols),
-                    static_cast<gcta_blas_int>(rows_i),
-                    1.0f, T_bf16, ldT,
-                    X_bf16_ptr + rs, ldX_bf16,
-                    1.0f, Y_ptr + cs, ldY);
-            } else {
-                const float* const T_f32 = strip_scratch_f32_.data();
-                cblas_sgemm(CblasColMajor, CblasTrans, CblasNoTrans,
-                            static_cast<gcta_blas_int>(rows_i), static_cast<gcta_blas_int>(cols),
-                            static_cast<gcta_blas_int>(cols_j),
-                            1.0f, T_f32, ldT,
-                            X_ptr + cs, ldX,
-                            1.0f, Y_ptr + rs, ldY);
-                cblas_sgemm(CblasColMajor, CblasNoTrans, CblasNoTrans,
-                            static_cast<gcta_blas_int>(cols_j), static_cast<gcta_blas_int>(cols),
-                            static_cast<gcta_blas_int>(rows_i),
-                            1.0f, T_f32, ldT,
-                            X_ptr + rs, ldX,
-                            1.0f, Y_ptr + cs, ldY);
-            }
-            if (stats) {
-                stats->gemm_s += std::chrono::duration<double>(Clock::now() - t_g0).count();
-                stats->tiles += 1;
-                stats->gemm_calls += 2;
-            }
-        }
-
-        const gcta_blas_int ldD = static_cast<gcta_blas_int>(pad_ld(rows_i));
-        const auto t_u0 = stats ? Clock::now() : Clock::time_point{};
-        if (use_bf16) {
-            detail::unpack_diag_tile_symmetric(
-                band_base, diag_ptr, rs, rows_i, strip_scratch_bf16_.data(), ldD, band_elem_lo);
-        } else {
-            detail::unpack_diag_tile_symmetric(
-                band_base, diag_ptr, rs, rows_i, strip_scratch_f32_.data(), ldD, band_elem_lo);
-        }
-        const auto t_g0 = stats ? Clock::now() : Clock::time_point{};
-        if (stats) {
-            stats->unpack_s += std::chrono::duration<double>(t_g0 - t_u0).count();
-        }
-        if (use_bf16) {
-            gcta_gemm_bf16bf16f32_colmajor(
-                'N', 'N',
-                static_cast<gcta_blas_int>(rows_i), static_cast<gcta_blas_int>(cols),
-                static_cast<gcta_blas_int>(rows_i),
-                1.0f, strip_scratch_bf16_.data(), ldD,
-                X_bf16_ptr + rs, ldX_bf16,
-                1.0f, Y_ptr + rs, ldY);
-        } else {
-            cblas_sgemm(CblasColMajor, CblasNoTrans, CblasNoTrans,
-                        static_cast<gcta_blas_int>(rows_i), static_cast<gcta_blas_int>(cols),
-                        static_cast<gcta_blas_int>(rows_i),
-                        1.0f, strip_scratch_f32_.data(), ldD,
-                        X_ptr + rs, ldX,
-                        1.0f, Y_ptr + rs, ldY);
-        }
-        if (stats) {
-            stats->gemm_s += std::chrono::duration<double>(Clock::now() - t_g0).count();
-            stats->tiles += 1;
-            stats->gemm_calls += 1;
-        }
-        if (sweep) sweep->release(b);
-    }
+            const int slot = active_buf_;
+            const GrmFp16* const band_base = reinterpret_cast<const GrmFp16*>(band_data(slot));
+            const size_t band_elem_lo = static_cast<size_t>(band_lo_[static_cast<size_t>(slot)]) *
+                                        (band_lo_[static_cast<size_t>(slot)] + 1) / 2ULL;
+            return std::make_pair(band_base, band_elem_lo);
+        },
+        [&](int b) { if (sweep) sweep->release(b); },
+        x_16_is_fp16);
 }
 
 inline PackedGrmFp16Handle load_packed_grm_fp16(
@@ -4122,7 +3983,8 @@ inline PackedGrmFp16Handle load_packed_grm_fp16(
                                                double* tr_K_out, double* tr_K2_out,
                                                gcta_chunked::MatvecStats* stats) {
         file->symm_large_k(X_ptr, ldX, X_bf16_pre, cols, Y_ptr, ldY, use_bf16,
-                           band_rows, col_chunk, tr_K_out, tr_K2_out, stats);
+                           band_rows, col_chunk, tr_K_out, tr_K2_out, stats,
+                           gcta_cpu_detail::prepacked_16_is_fp16_tls());
     };
     // Avoid small-k tile starvation in PCA rSVD (k_ext < 256): use 8192-row tiles.
     handle.reader_f32.small_k_block_size = std::min(n, 8192);

@@ -3453,10 +3453,11 @@ void MLMA::run(const gcta_cli::MlmaOptions& opts, const std::string& out_prefix)
     mlma_tuning.profile       = opts.mlma_profile;
     MlmaProfileStats mlma_prof;
     MlmaProfileStats* mlma_prof_ptr = mlma_tuning.profile ? &mlma_prof : nullptr;
+    auto mlma_phase_t0 = mlma_t0;
     auto log_mlma_profile = [&]() {
         if (!mlma_tuning.profile) return;
         const double total_s = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - mlma_t0).count();
+            std::chrono::steady_clock::now() - mlma_phase_t0).count();
         LOGGER.i(0, std::format(
             "[mlma-profile] reml_load_s={:.3f} reml_io_wait_s={:.3f} reml_unpack_s={:.3f} "
             "reml_dio={} reml_io_t={} reml_slot_mb={} q_build_s={:.3f} q_reorder_s={:.3f} "
@@ -4030,6 +4031,7 @@ void MLMA::run(const gcta_cli::MlmaOptions& opts, const std::string& out_prefix)
                 return;
             }
             log_reml_profile();
+            mlma_phase_t0 = std::chrono::steady_clock::now();
 
             // Deterministic y_adj = y - X*b
             y_vec = compute_y_adj_deterministic(y_vec, X_design, ctx.b.cast<float>());

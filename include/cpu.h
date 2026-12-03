@@ -559,7 +559,7 @@ inline void extract_upper_f2d(
 }
 
 inline int dpotrf_for_cholqr(int lapack_cap, gcta_blas_int k, double* G) {
-    if (gcta_gpu::is_active() && k >= 1024 && k <= std::numeric_limits<int>::max()) {
+    if (gcta_gpu::has_fast_fp64() && k >= 1024 && k <= std::numeric_limits<int>::max()) {
         int gpu_info = -1;
         if (gcta_gpu::dpotrf_lower_f64_host(static_cast<int>(k), G, static_cast<int>(k), &gpu_info)) {
             return gpu_info;
@@ -949,12 +949,20 @@ inline int gcta_cholesky_qr_thin_Q(gcta_blas_int m, gcta_blas_int k, float* Y, g
         }
     }
 
+    int cpu_start_pass = 0;
+    int cpu_shifts_used = 0;
+    bool cpu_prev_shifted = false;
+    int cpu_max_passes = base_passes;
+
     if (want_gpu_qr) {
         gcta_gpu::CholeskyQrGpuSession gpu_qr;
         if (gpu_qr.begin(static_cast<int>(m), static_cast<int>(k), Y, static_cast<int>(ldY))) {
             const int stats_passes_init = stats ? stats->passes : 0;
             const int stats_shifted_init = stats ? stats->shifted : 0;
+            const bool was_resident = gpu_qr.is_resident();
             bool gpu_failed = false;
+            bool need_host_apply_cur_pass = false;
+            int fail_pass = 0;
             int shifts_used = 0;
             bool prev_shifted = false;
             int max_passes = base_passes;
@@ -962,9 +970,10 @@ inline int gcta_cholesky_qr_thin_Q(gcta_blas_int m, gcta_blas_int k, float* Y, g
                 if (stats) ++stats->passes;
                 if (!gpu_qr.compute_gram_lower(Y, static_cast<int>(ldY), G_f.data(), static_cast<int>(k))) {
                     gpu_failed = true;
+                    fail_pass = pass;
                     break;
                 }
-                if (gpu_qr.is_resident()) {
+                if (gpu_qr.is_resident() && pass >= 1 && !prev_shifted) {
                     int sp_info = -1;
                     const int sp_rc = gpu_qr.try_spotrf_and_apply_resident(&sp_info);
                     if (sp_rc == 0) {
@@ -973,6 +982,7 @@ inline int gcta_cholesky_qr_thin_Q(gcta_blas_int m, gcta_blas_int k, float* Y, g
                     }
                     if (sp_rc < 0) {
                         gpu_failed = true;
+                        fail_pass = pass;
                         break;
                     }
                 }
@@ -1002,27 +1012,50 @@ inline int gcta_cholesky_qr_thin_Q(gcta_blas_int m, gcta_blas_int k, float* Y, g
                     prev_shifted = false;
                 }
                 gcta_cpu_detail::copy_lower_d2f(k, G.data(), G_f.data());
-                if (!gpu_qr.apply_inv_chol_right(G_f.data(), static_cast<int>(k), Y, static_cast<int>(ldY))) {
+                int apply_done_rows = 0;
+                if (!gpu_qr.apply_inv_chol_right(G_f.data(), static_cast<int>(k), Y, static_cast<int>(ldY),
+                                                 &apply_done_rows)) {
                     gpu_failed = true;
+                    fail_pass = pass;
+                    need_host_apply_cur_pass = !was_resident;
+                    if (!was_resident && apply_done_rows > 0) {
+                        gpu_qr.release();
+                        return -1;
+                    }
                     break;
                 }
             }
             if (!gpu_failed && gpu_qr.finish(Y, static_cast<int>(ldY))) {
                 return 0;
             }
-            const bool can_restart_cpu = gpu_qr.is_resident();
             gpu_qr.release();
-            if (can_restart_cpu && stats) {
-                stats->passes = stats_passes_init;
-                stats->shifted = stats_shifted_init;
+            if (was_resident) {
+                if (stats) {
+                    stats->passes = stats_passes_init;
+                    stats->shifted = stats_shifted_init;
+                }
+            } else if (gpu_failed) {
+                if (need_host_apply_cur_pass) {
+                    if (!gcta_cpu_detail::apply_lower_chol_inv_right(m, k, G.data(), G_f.data(), Y, ldY)) {
+                        if (stats) ++stats->householder;
+                        return gcta_qr_thin_Q(m, k, Y, ldY);
+                    }
+                    cpu_start_pass = fail_pass + 1;
+                } else {
+                    if (stats && stats->passes > stats_passes_init) --stats->passes;
+                    cpu_start_pass = fail_pass;
+                }
+                cpu_shifts_used = shifts_used;
+                cpu_prev_shifted = prev_shifted;
+                cpu_max_passes = max_passes;
             }
         }
     }
 
-    int shifts_used = 0;
-    bool prev_shifted = false;
-    int max_passes = base_passes;
-    for (int pass = 0; pass < max_passes; ++pass) {
+    int shifts_used = cpu_shifts_used;
+    bool prev_shifted = cpu_prev_shifted;
+    int max_passes = cpu_max_passes;
+    for (int pass = cpu_start_pass; pass < max_passes; ++pass) {
         if (stats) ++stats->passes;
         cblas_ssyrk(CblasColMajor, CblasLower, CblasTrans, k, m, 1.0f, Y, ldY, 0.0f, G_f.data(), k);
         gcta_cpu_detail::copy_lower_f2d(k, G_f.data(), G.data());

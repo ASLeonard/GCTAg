@@ -576,6 +576,7 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
             }
         }
         if (!q_uk.gpu_cache || !q_uk.gpu_cache->valid()) {
+            convert_quantized_woodbury_kn_to_cpu_layout(q_uk);
             const bool do_reorder_q =
                 (tuning.reorder_q == MlmaReorderPolicy::On) ||
                 (tuning.reorder_q == MlmaReorderPolicy::Auto &&
@@ -698,6 +699,9 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
     if (g_block_bytes > 0 && !G_block_i8) {
         LOGGER.e(0, "Failed to allocate int8 genotype streaming block.");
     }
+    gcta_gpu::ScopedHostPin pin_g_block(
+        (use_fast_i8 && q_uk.gpu_cache && q_uk.gpu_cache->valid()) ? G_block_i8.get() : nullptr,
+        g_block_bytes);
     Eigen::VectorXf Xt_Vi_y(BLOCK);
     Eigen::VectorXf xvx_diag(BLOCK);
     Eigen::MatrixXf UkX_scratch;
@@ -1343,7 +1347,7 @@ inline void run_mlma_stream_association(RemlCtx& ctx,
         const auto t_qb0 = prof ? Clock::now() : Clock::time_point{};
         QuantizedWoodburyUk q_uk = build_quantized_woodbury_uk_from_nxk(
             Uk_view, sqrt_ck_f, w_sqrt, unit_weights, S_w2, fast_mlma, tuning.q_rows,
-            /*release_src_pages=*/true);
+            /*release_src_pages=*/true, /*kn_layout=*/gcta_gpu::has_int8_imma());
         if (prof) {
             prof->q_build_s += std::chrono::duration<double>(Clock::now() - t_qb0).count();
         }

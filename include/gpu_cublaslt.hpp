@@ -116,6 +116,28 @@ bool gemm_fp16_colmajor_host(
     float beta,
     float* C_f32, int ldc);
 
+bool gemm_f32_colmajor_host(
+    char transA, char transB,
+    int m, int n, int k,
+    float alpha,
+    const float* A, int ldA,
+    const float* B, int ldB,
+    float beta,
+    float* C, int ldC);
+
+class ScopedHostPin {
+public:
+    ScopedHostPin(void* ptr, size_t bytes) noexcept;
+    ~ScopedHostPin() noexcept;
+    ScopedHostPin(const ScopedHostPin&) = delete;
+    ScopedHostPin& operator=(const ScopedHostPin&) = delete;
+    bool pinned() const noexcept { return pinned_; }
+
+private:
+    void* ptr_ = nullptr;
+    bool pinned_ = false;
+};
+
 // Stage 1: VRAM-resident GRM INT8 session (used by GrmBedInt8.cpp)
 class GrmInt8GpuSession {
 public:
@@ -222,7 +244,8 @@ public:
     bool is_resident() const noexcept;
     bool compute_gram_lower(const float* Y_host, int ldY, float* G_f_host, int ldG);
     int try_spotrf_and_apply_resident(int* spotrf_info);
-    bool apply_inv_chol_right(const float* L_f_host, int ldL, float* Y_host, int ldY);
+    bool apply_inv_chol_right(const float* L_f_host, int ldL, float* Y_host, int ldY,
+                              int* completed_rows = nullptr);
     bool finish(float* Y_host, int ldY);
     void release() noexcept;
 

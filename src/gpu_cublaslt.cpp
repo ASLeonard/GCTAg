@@ -976,6 +976,23 @@ bool gemm_fp16_colmajor_host(
     return cuda_ok(cudaStreamSynchronize(s));
 }
 
+ScopedHostPin::ScopedHostPin(void* ptr, size_t bytes) noexcept {
+    if (!is_active() || ptr == nullptr || bytes == 0) return;
+    if (cuda_ok(cudaHostRegister(ptr, bytes, cudaHostRegisterDefault))) {
+        ptr_ = ptr;
+        pinned_ = true;
+    }
+}
+
+ScopedHostPin::~ScopedHostPin() noexcept {
+    if (pinned_ && ptr_ != nullptr) {
+        (void)cudaHostUnregister(ptr_);
+        clear_cuda_sticky_error();
+        ptr_ = nullptr;
+        pinned_ = false;
+    }
+}
+
 // ===========================================================================
 // Stage 1: GrmInt8GpuSession
 // ===========================================================================
@@ -1420,8 +1437,8 @@ void SymmTileExecutor::release() noexcept {
 // ===========================================================================
 namespace {
 
-void transpose_q_to_kn_pad16(
-    const int8_t* src_col, int q_ld, int qr, int n, int n_pad16, int qr_pad4, int8_t* dst_kn)
+void transpose_q_to_kn_pad64(
+    const int8_t* src_col, int q_ld, int qr, int n, int n_pad64, int qr_pad4, int8_t* dst_kn)
 {
     if (qr > 0 && n > 0) {
         constexpr int kBlk = 64;
@@ -1443,22 +1460,22 @@ void transpose_q_to_kn_pad16(
                     }
                 }
                 for (int dr = 0; dr < rb; ++dr) {
-                    std::memcpy(dst_kn + s0 + static_cast<size_t>(r0 + dr) * n_pad16,
+                    std::memcpy(dst_kn + s0 + static_cast<size_t>(r0 + dr) * n_pad64,
                                 blk[dr], static_cast<size_t>(sb));
                 }
             }
         }
     }
-    if (n_pad16 > n && qr > 0) {
-        const size_t tail = static_cast<size_t>(n_pad16 - n);
+    if (n_pad64 > n && qr > 0) {
+        const size_t tail = static_cast<size_t>(n_pad64 - n);
         #pragma omp parallel for schedule(static) if (static_cast<size_t>(qr) * tail >= 16384)
         for (int r = 0; r < qr; ++r) {
-            std::memset(dst_kn + n + static_cast<size_t>(r) * n_pad16, 0, tail);
+            std::memset(dst_kn + n + static_cast<size_t>(r) * n_pad64, 0, tail);
         }
     }
-    if (qr_pad4 > qr && n_pad16 > 0) {
-        std::memset(dst_kn + static_cast<size_t>(qr) * n_pad16, 0,
-                    static_cast<size_t>(qr_pad4 - qr) * static_cast<size_t>(n_pad16));
+    if (qr_pad4 > qr && n_pad64 > 0) {
+        std::memset(dst_kn + static_cast<size_t>(qr) * n_pad64, 0,
+                    static_cast<size_t>(qr_pad4 - qr) * static_cast<size_t>(n_pad64));
     }
 }
 
@@ -1479,7 +1496,7 @@ struct GpuWbTile {
 
 struct WoodburyGpuCache::Impl {
     std::mutex exec_mu;
-    int n = 0, n_pad16 = 0;
+    int n = 0, n_pad64 = 0;
     size_t max_q_rows = 0, max_r_count = 0, max_q_kn_elems = 0;
     size_t vram_q_bytes = 0, host_q_bytes = 0;
     bool valid = false, has_lo = false;
@@ -1508,31 +1525,37 @@ struct WoodburyGpuCache::Impl {
         clear_cuda_sticky_error();
     }
 
-    bool stage_or_upload_tile(const int8_t* src_q, int q_ld, int qr, int qr_pad4, size_t budget,
-                              AlignedRawBuffer<int8_t, 64>& staging,
-                              DeviceBuffer<int8_t>& dst_dev, AlignedRawBuffer<int8_t, 64>& dst_host) {
-        const size_t kn_elems = static_cast<size_t>(n_pad16) * qr_pad4;
+    bool upload_prepacked_kn_tile(const int8_t* src_kn, int qr_pad4, size_t budget,
+                                  DeviceBuffer<int8_t>& dst_dev, AlignedRawBuffer<int8_t, 64>& dst_host) {
+        const size_t kn_elems = static_cast<size_t>(n_pad64) * qr_pad4;
         max_q_kn_elems = std::max(max_q_kn_elems, kn_elems);
-        if (staging.size() < kn_elems) staging.resize(kn_elems);
-        transpose_q_to_kn_pad16(src_q, q_ld, qr, n, n_pad16, qr_pad4, staging.data());
-
         if (vram_q_bytes + kn_elems <= budget && dst_dev.try_allocate(kn_elems) &&
-            cuda_ok(cudaMemcpy(dst_dev.data(), staging.data(), kn_elems, cudaMemcpyHostToDevice))) {
+            cuda_ok(cudaMemcpy(dst_dev.data(), src_kn, kn_elems, cudaMemcpyHostToDevice))) {
             vram_q_bytes += kn_elems;
         } else {
             clear_cuda_sticky_error();
             dst_dev.reset();
             dst_host.resize(kn_elems);
-            std::memcpy(dst_host.data(), staging.data(), kn_elems);
+            std::memcpy(dst_host.data(), src_kn, kn_elems);
             host_q_bytes += kn_elems;
         }
         return true;
     }
 
+    bool stage_or_upload_tile(const int8_t* src_q, int q_ld, int qr, int qr_pad4, size_t budget,
+                              AlignedRawBuffer<int8_t, 64>& staging,
+                              DeviceBuffer<int8_t>& dst_dev, AlignedRawBuffer<int8_t, 64>& dst_host) {
+        const size_t kn_elems = static_cast<size_t>(n_pad64) * qr_pad4;
+        max_q_kn_elems = std::max(max_q_kn_elems, kn_elems);
+        if (staging.size() < kn_elems) staging.resize(kn_elems);
+        transpose_q_to_kn_pad64(src_q, q_ld, qr, n, n_pad64, qr_pad4, staging.data());
+        return upload_prepacked_kn_tile(staging.data(), qr_pad4, budget, dst_dev, dst_host);
+    }
+
     const int8_t* resolve_q_dev(const DeviceBuffer<int8_t>& dev, const AlignedRawBuffer<int8_t, 64>& host,
                                 int pad4) noexcept {
         if (dev.data() != nullptr) return dev.data();
-        const size_t q_bytes = static_cast<size_t>(n_pad16) * pad4;
+        const size_t q_bytes = static_cast<size_t>(n_pad64) * pad4;
         if (!cuda_ok(cudaMemcpyAsync(overflow_q_dev.data(), host.data(), q_bytes,
                                      cudaMemcpyHostToDevice, sync.stream_a))) {
             return nullptr;
@@ -1579,13 +1602,13 @@ struct WoodburyGpuCache::Impl {
 
             if (!cuda_ok(cudaStreamWaitEvent(sync.stream_a, sync.ev_b[slot], 0))) return sync_and_fail();
             const int8_t* const Q_hi = resolve_q_dev(tile.Q_kn_dev, tile.Q_kn_host, tile.qr_pad4);
-            if (!Q_hi || !gemm_s8s8s32_tn_dev_impl(out_rows, cols, n_pad16, Q_hi, n_pad16,
+            if (!Q_hi || !gemm_s8s8s32_tn_dev_impl(out_rows, cols, n_pad64, Q_hi, n_pad64,
                                                   g_dev.data(), ldG, 0, p_dev[slot].data(), ldP, sync.stream_a)) {
                 return sync_and_fail();
             }
             if (refine) {
                 const int8_t* const Q_lo = resolve_q_dev(tile.Q_lo_kn_dev, tile.Q_lo_kn_host, tile.rc_pad4);
-                if (!Q_lo || !gemm_s8s8s32_tn_dev_impl(out_rows, cols, n_pad16, Q_lo, n_pad16,
+                if (!Q_lo || !gemm_s8s8s32_tn_dev_impl(out_rows, cols, n_pad64, Q_lo, n_pad64,
                                                       g_dev.data(), ldG, 0, p_lo_dev[slot].data(), ldP, sync.stream_a)) {
                     return sync_and_fail();
                 }
@@ -1632,7 +1655,7 @@ bool WoodburyGpuCache::build(const QuantizedWoodburyUk& q_uk, bool include_lo_re
     std::lock_guard<std::mutex> lk(impl_->exec_mu);
     impl_->release_all();
     impl_->n = q_uk.n;
-    impl_->n_pad16 = round_up_i(q_uk.n, 16);
+    impl_->n_pad64 = round_up_i(q_uk.n, 64);
 
     size_t max_kn = 0, total_kn = 0;
     for (const auto& src : q_uk.tiles) {
@@ -1640,11 +1663,11 @@ bool WoodburyGpuCache::build(const QuantizedWoodburyUk& q_uk, bool include_lo_re
             impl_->release_all();
             return false;
         }
-        const size_t kn_hi = static_cast<size_t>(impl_->n_pad16) * round_up_i(src.q_rows, 4);
+        const size_t kn_hi = static_cast<size_t>(impl_->n_pad64) * round_up_i(src.q_rows, 4);
         max_kn = std::max(max_kn, kn_hi);
         total_kn += kn_hi;
         if (include_lo_refine && src.has_lo_refine && src.r_count > 0 && src.Q_lo_refine) {
-            const size_t kn_lo = static_cast<size_t>(impl_->n_pad16) * round_up_i(src.r_count, 4);
+            const size_t kn_lo = static_cast<size_t>(impl_->n_pad64) * round_up_i(src.r_count, 4);
             max_kn = std::max(max_kn, kn_lo);
             total_kn += kn_lo;
         }
@@ -1669,8 +1692,13 @@ bool WoodburyGpuCache::build(const QuantizedWoodburyUk& q_uk, bool include_lo_re
         dst.has_lo_refine = include_lo_refine && src.has_lo_refine && src.r_count > 0 && src.Q_lo_refine;
         impl_->max_q_rows = std::max(impl_->max_q_rows, static_cast<size_t>(src.q_rows));
         impl_->max_r_count = std::max(impl_->max_r_count, static_cast<size_t>(src.r_count));
-        impl_->stage_or_upload_tile(src.Q.get(), src.q_ld > 0 ? src.q_ld : src.q_rows,
-                                    src.q_rows, dst.qr_pad4, budget, staging, dst.Q_kn_dev, dst.Q_kn_host);
+        if (src.q_is_kn_layout && src.q_kn_ld == impl_->n_pad64 &&
+            src.q_bytes >= static_cast<size_t>(impl_->n_pad64) * static_cast<size_t>(dst.qr_pad4)) {
+            impl_->upload_prepacked_kn_tile(src.Q.get(), dst.qr_pad4, budget, dst.Q_kn_dev, dst.Q_kn_host);
+        } else {
+            impl_->stage_or_upload_tile(src.Q.get(), src.q_ld > 0 ? src.q_ld : src.q_rows,
+                                        src.q_rows, dst.qr_pad4, budget, staging, dst.Q_kn_dev, dst.Q_kn_host);
+        }
     }
     if (include_lo_refine) {
         for (size_t ti = 0; ti < q_uk.tiles.size(); ++ti) {
@@ -1678,8 +1706,14 @@ bool WoodburyGpuCache::build(const QuantizedWoodburyUk& q_uk, bool include_lo_re
             auto& dst = impl_->tiles[ti];
             if (!dst.has_lo_refine) continue;
             impl_->has_lo = true;
-            impl_->stage_or_upload_tile(src.Q_lo_refine.get(), src.q_lo_ld > 0 ? src.q_lo_ld : src.r_count,
-                                        src.r_count, dst.rc_pad4, budget, staging, dst.Q_lo_kn_dev, dst.Q_lo_kn_host);
+            if (src.q_is_kn_layout && src.q_kn_ld == impl_->n_pad64 &&
+                src.q_lo_bytes >= static_cast<size_t>(impl_->n_pad64) * static_cast<size_t>(dst.rc_pad4)) {
+                impl_->upload_prepacked_kn_tile(
+                    src.Q_lo_refine.get(), dst.rc_pad4, budget, dst.Q_lo_kn_dev, dst.Q_lo_kn_host);
+            } else {
+                impl_->stage_or_upload_tile(src.Q_lo_refine.get(), src.q_lo_ld > 0 ? src.q_lo_ld : src.r_count,
+                                            src.r_count, dst.rc_pad4, budget, staging, dst.Q_lo_kn_dev, dst.Q_lo_kn_host);
+            }
         }
     }
     impl_->valid = true;
@@ -1689,7 +1723,7 @@ bool WoodburyGpuCache::build(const QuantizedWoodburyUk& q_uk, bool include_lo_re
 bool WoodburyGpuCache::project_snp_block(int cols, const int8_t* G_sub, int ldG, const TileReadyCallback& cb) {
     if (!impl_) return false;
     std::lock_guard<std::mutex> lk(impl_->exec_mu);
-    if (!valid() || cols <= 0 || !G_sub || ldG < impl_->n_pad16 || (ldG % 16) != 0) return false;
+    if (!valid() || cols <= 0 || !G_sub || ldG < impl_->n_pad64 || (ldG % 16) != 0) return false;
     return impl_->run_double_buffered(cols, G_sub, ldG, false,
         [&](size_t ti, const int32_t* p_hi, const int32_t*, int ldP) { cb(ti, p_hi, ldP); });
 }
@@ -1697,7 +1731,7 @@ bool WoodburyGpuCache::project_snp_block(int cols, const int8_t* G_sub, int ldG,
 bool WoodburyGpuCache::refine_candidates_batch(int cols, const int8_t* G_sub, int ldG, const RefineTileCallback& cb) {
     if (!impl_) return false;
     std::lock_guard<std::mutex> lk(impl_->exec_mu);
-    if (!valid() || !has_lo_refine() || cols <= 0 || !G_sub || ldG < impl_->n_pad16 || (ldG % 16) != 0) return false;
+    if (!valid() || !has_lo_refine() || cols <= 0 || !G_sub || ldG < impl_->n_pad64 || (ldG % 16) != 0) return false;
     return impl_->run_double_buffered(cols, G_sub, ldG, true, cb);
 }
 
@@ -2024,7 +2058,10 @@ int CholeskyQrGpuSession::try_spotrf_and_apply_resident(int* spotrf_info) {
     return 0;
 }
 
-bool CholeskyQrGpuSession::apply_inv_chol_right(const float* L_f_host, int ldL, float* Y_host, int ldY) {
+bool CholeskyQrGpuSession::apply_inv_chol_right(
+    const float* L_f_host, int ldL, float* Y_host, int ldY, int* completed_rows)
+{
+    if (completed_rows) *completed_rows = 0;
     if (!impl_ || !impl_->active || !L_f_host || ldL < impl_->k) return false;
     if (!impl_->resident && (!Y_host || ldY < impl_->m)) return false;
 
@@ -2050,6 +2087,7 @@ bool CholeskyQrGpuSession::apply_inv_chol_right(const float* L_f_host, int ldL, 
             sync_and_clear(s);
             return false;
         }
+        if (completed_rows) *completed_rows = impl_->m;
         return true;
     }
 
@@ -2068,6 +2106,7 @@ bool CholeskyQrGpuSession::apply_inv_chol_right(const float* L_f_host, int ldL, 
             sync_and_clear(s);
             return false;
         }
+        if (completed_rows) *completed_rows = r0 + rb;
     }
     return true;
 }
@@ -2364,6 +2403,119 @@ bool rotate_basis_f32_host(
     return true;
 }
 
+bool gemm_f32_colmajor_host(
+    char transA, char transB,
+    int m, int n, int k,
+    float alpha,
+    const float* A, int ldA,
+    const float* B, int ldB,
+    float beta,
+    float* C, int ldC)
+{
+    if (m <= 0 || n <= 0 || k <= 0) return true;
+    const bool tA = (transA == 'T' || transA == 't');
+    const bool tB = (transB == 'T' || transB == 't');
+    if (tB || !is_active() || !A || !B || !C || ldC < m) return false;
+
+    const int a_min_ld = tA ? k : m;
+    if (ldA < a_min_ld || ldB < k) return false;
+
+    GpuContext& c = ctx();
+    std::lock_guard<std::mutex> lk(c.dense_mu);
+    if (!ensure_blas_handle(c)) return false;
+
+    const size_t avail = current_avail_vram_bytes();
+    cudaStream_t s = c.default_stream;
+
+    if (tA) {
+        // C(m x n) = alpha * A(k x m)^T * B(k x n) + beta * C(m x n), k-tiled.
+        const size_t c_elems = static_cast<size_t>(m) * static_cast<size_t>(n);
+        const size_t c_bytes = c_elems * sizeof(float);
+        if (avail <= c_bytes) return false;
+
+        const size_t k_row_bytes = (static_cast<size_t>(m) + static_cast<size_t>(n)) * sizeof(float);
+        const int kb = compute_row_tile_size(k, k_row_bytes, avail - c_bytes, /*cap_rows=*/32768);
+        if (kb <= 0) return false;
+
+        DeviceBuffer<float> C_dev, A_dev, B_dev;
+        if (!C_dev.try_allocate(c_elems) ||
+            !A_dev.try_allocate(static_cast<size_t>(kb) * static_cast<size_t>(m)) ||
+            !B_dev.try_allocate(static_cast<size_t>(kb) * static_cast<size_t>(n))) {
+            return false;
+        }
+        if (beta != 0.0f &&
+            !copy_2d_sync_stream(C_dev.data(), m, C, ldC, m, n, cudaMemcpyHostToDevice, s)) {
+            sync_and_clear(s);
+            return false;
+        }
+        const float one = 1.0f;
+        for (int k0 = 0; k0 < k; k0 += kb) {
+            const int cur_kb = std::min(kb, k - k0);
+            if (!copy_2d_sync_stream(A_dev.data(), cur_kb, A + k0, ldA, cur_kb, m, cudaMemcpyHostToDevice, s) ||
+                !copy_2d_sync_stream(B_dev.data(), cur_kb, B + k0, ldB, cur_kb, n, cudaMemcpyHostToDevice, s)) {
+                sync_and_clear(s);
+                return false;
+            }
+            const float cur_beta = (k0 == 0) ? beta : one;
+            if (cublasSgemm(c.blas_handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                            m, n, cur_kb, &alpha,
+                            A_dev.data(), cur_kb, B_dev.data(), cur_kb,
+                            &cur_beta, C_dev.data(), m) != CUBLAS_STATUS_SUCCESS) {
+                sync_and_clear(s);
+                return false;
+            }
+        }
+        if (!copy_2d_sync_stream(C, ldC, C_dev.data(), m, m, n, cudaMemcpyDeviceToHost, s) ||
+            !cuda_ok(cudaStreamSynchronize(s))) {
+            sync_and_clear(s);
+            return false;
+        }
+        return true;
+    }
+
+    // NN: C(m x n) = alpha * A(m x k) * B(k x n) + beta * C(m x n), m-tiled.
+    const size_t b_elems = static_cast<size_t>(k) * static_cast<size_t>(n);
+    const size_t b_bytes = b_elems * sizeof(float);
+    if (avail <= b_bytes) return false;
+
+    const size_t m_row_bytes = (static_cast<size_t>(k) + static_cast<size_t>(n)) * sizeof(float);
+    const int mb = compute_row_tile_size(m, m_row_bytes, avail - b_bytes, /*cap_rows=*/32768);
+    if (mb <= 0) return false;
+
+    DeviceBuffer<float> B_dev, A_dev, C_dev;
+    if (!B_dev.try_allocate(b_elems) ||
+        !A_dev.try_allocate(static_cast<size_t>(mb) * static_cast<size_t>(k)) ||
+        !C_dev.try_allocate(static_cast<size_t>(mb) * static_cast<size_t>(n))) {
+        return false;
+    }
+    if (!copy_2d_sync_stream(B_dev.data(), k, B, ldB, k, n, cudaMemcpyHostToDevice, s)) {
+        sync_and_clear(s);
+        return false;
+    }
+    for (int r0 = 0; r0 < m; r0 += mb) {
+        const int cur_mb = std::min(mb, m - r0);
+        if (!copy_2d_sync_stream(A_dev.data(), cur_mb, A + r0, ldA, cur_mb, k, cudaMemcpyHostToDevice, s)) {
+            sync_and_clear(s);
+            return false;
+        }
+        if (beta != 0.0f &&
+            !copy_2d_sync_stream(C_dev.data(), cur_mb, C + r0, ldC, cur_mb, n, cudaMemcpyHostToDevice, s)) {
+            sync_and_clear(s);
+            return false;
+        }
+        if (cublasSgemm(c.blas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                        cur_mb, n, k, &alpha,
+                        A_dev.data(), cur_mb, B_dev.data(), k,
+                        &beta, C_dev.data(), cur_mb) != CUBLAS_STATUS_SUCCESS ||
+            !copy_2d_sync_stream(C + r0, ldC, C_dev.data(), cur_mb, cur_mb, n, cudaMemcpyDeviceToHost, s) ||
+            !cuda_ok(cudaStreamSynchronize(s))) {
+            sync_and_clear(s);
+            return false;
+        }
+    }
+    return true;
+}
+
 #else  // !GCTA_USE_CUDA
 
 bool gemm_s8s8s32_tn_dev(int, int, int, const int8_t*, int, const int8_t*, int, int32_t, int32_t*, int, void*) { return false; }
@@ -2371,6 +2523,9 @@ bool gemm_u8s8s32_kmajor_nt_host(int, int, int, const int8_t*, int, const int8_t
 bool gemm_u8s8s32_kmajor_nt_rowmajor_host(int, int, int, const int8_t*, int, const int8_t*, int32_t*, int, int32_t) { return false; }
 bool gemm_s8s8s32_colmajor_nn_host(int, int, int, const int8_t*, int, const int8_t*, int, int32_t*, int, int32_t) { return false; }
 bool gemm_fp16_colmajor_host(char, char, int, int, int, float, const uint16_t*, int, const uint16_t*, int, float, float*, int) { return false; }
+bool gemm_f32_colmajor_host(char, char, int, int, int, float, const float*, int, const float*, int, float, float*, int) { return false; }
+ScopedHostPin::ScopedHostPin(void*, size_t) noexcept {}
+ScopedHostPin::~ScopedHostPin() noexcept = default;
 
 struct GrmInt8GpuSession::Impl {};
 GrmInt8GpuSession::GrmInt8GpuSession() = default;
@@ -2423,7 +2578,10 @@ bool CholeskyQrGpuSession::begin(int, int, const float*, int) { return false; }
 bool CholeskyQrGpuSession::is_resident() const noexcept { return false; }
 bool CholeskyQrGpuSession::compute_gram_lower(const float*, int, float*, int) { return false; }
 int CholeskyQrGpuSession::try_spotrf_and_apply_resident(int*) { return -1; }
-bool CholeskyQrGpuSession::apply_inv_chol_right(const float*, int, float*, int) { return false; }
+bool CholeskyQrGpuSession::apply_inv_chol_right(const float*, int, float*, int, int* completed_rows) {
+    if (completed_rows) *completed_rows = 0;
+    return false;
+}
 bool CholeskyQrGpuSession::finish(float*, int) { return false; }
 void CholeskyQrGpuSession::release() noexcept {}
 

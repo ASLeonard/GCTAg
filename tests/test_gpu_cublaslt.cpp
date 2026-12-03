@@ -602,12 +602,12 @@ void test_gpu_woodbury_cache() {
 
     auto verify_cache = [&](const QuantizedWoodburyUk& q_uk, gcta_gpu::WoodburyGpuCache& cache, int cols, int ldG) {
         const int n = q_uk.n;
-        const int n_pad16 = (n + 15) & ~15;
+        const int n_pad64 = (n + 63) & ~63;
         std::vector<int8_t> G(static_cast<size_t>(ldG) * cols, 0);
         for (int c = 0; c < cols; ++c) {
             for (int s = 0; s < n; ++s)
                 G[s + static_cast<size_t>(c) * ldG] = static_cast<int8_t>(d_g(rng));
-            for (int s = n; s < n_pad16; ++s)
+            for (int s = n; s < n_pad64; ++s)
                 G[s + static_cast<size_t>(c) * ldG] = 0;
         }
 
@@ -620,7 +620,10 @@ void test_gpu_woodbury_cache() {
                 for (int r = 0; r < tile.q_rows; ++r) {
                     int32_t acc = 0;
                     for (int s = 0; s < n; ++s) {
-                        acc += static_cast<int32_t>(tile.Q.get()[r + static_cast<size_t>(s) * tile.q_ld]) *
+                        const int8_t q_sr = tile.q_is_kn_layout
+                            ? tile.Q.get()[static_cast<size_t>(s) + static_cast<size_t>(r) * tile.q_kn_ld]
+                            : tile.Q.get()[r + static_cast<size_t>(s) * tile.q_ld];
+                        acc += static_cast<int32_t>(q_sr) *
                                static_cast<int32_t>(G[s + static_cast<size_t>(c) * ldG]);
                     }
                     CHECK_EQ(p_host[r + static_cast<size_t>(c) * ldP], acc);
@@ -644,8 +647,14 @@ void test_gpu_woodbury_cache() {
                         int32_t acc_hi = 0, acc_lo = 0;
                         for (int s = 0; s < n; ++s) {
                             const int32_t g_sc = static_cast<int32_t>(G[s + static_cast<size_t>(c) * ldG]);
-                            acc_hi += static_cast<int32_t>(tile.Q.get()[r + static_cast<size_t>(s) * tile.q_ld]) * g_sc;
-                            acc_lo += static_cast<int32_t>(tile.Q_lo_refine.get()[r + static_cast<size_t>(s) * tile.q_lo_ld]) * g_sc;
+                            const int8_t q_hi_sr = tile.q_is_kn_layout
+                                ? tile.Q.get()[static_cast<size_t>(s) + static_cast<size_t>(r) * tile.q_kn_ld]
+                                : tile.Q.get()[r + static_cast<size_t>(s) * tile.q_ld];
+                            const int8_t q_lo_sr = tile.q_is_kn_layout
+                                ? tile.Q_lo_refine.get()[static_cast<size_t>(s) + static_cast<size_t>(r) * tile.q_kn_ld]
+                                : tile.Q_lo_refine.get()[r + static_cast<size_t>(s) * tile.q_lo_ld];
+                            acc_hi += static_cast<int32_t>(q_hi_sr) * g_sc;
+                            acc_lo += static_cast<int32_t>(q_lo_sr) * g_sc;
                         }
                         CHECK_EQ(p_hi[r + static_cast<size_t>(c) * ldP], acc_hi);
                         CHECK_EQ(p_lo[r + static_cast<size_t>(c) * ldP], acc_lo);
@@ -666,7 +675,7 @@ void test_gpu_woodbury_cache() {
         // Invalid / fallback parameter guards
         std::vector<int8_t> dummy_g(16 * 16, 0);
         CHECK_TRUE(!cache->project_snp_block(0, dummy_g.data(), 192, [](size_t, const int32_t*, int) {}));
-        CHECK_TRUE(!cache->project_snp_block(4, dummy_g.data(), 128, [](size_t, const int32_t*, int) {})); // ldG < n_pad16
+        CHECK_TRUE(!cache->project_snp_block(4, dummy_g.data(), 128, [](size_t, const int32_t*, int) {})); // ldG < n_pad64
         CHECK_TRUE(!cache->project_snp_block(4, dummy_g.data(), 150, [](size_t, const int32_t*, int) {})); // ldG % 16 != 0
 
         // include_lo_refine = false
@@ -674,6 +683,24 @@ void test_gpu_woodbury_cache() {
         CHECK_TRUE(cache_no_lo && cache_no_lo->valid() && !cache_no_lo->has_lo_refine());
         CHECK_TRUE(!cache_no_lo->refine_candidates_batch(4, dummy_g.data(), 192, [](size_t, const int32_t*, const int32_t*, int) {}));
         verify_cache(q_uk, *cache_no_lo, /*cols=*/32, /*ldG=*/192);
+    }
+
+    // 1b. Direct kn_layout QuantizedWoodburyUk -> WoodburyGpuCache
+    {
+        std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+        const int n = 133, k = 160;
+        Eigen::MatrixXf Uk(n, k);
+        for (int j = 0; j < k; ++j)
+            for (int i = 0; i < n; ++i)
+                Uk(i, j) = fdist(rng);
+        Eigen::VectorXf sqrt_ck = Eigen::VectorXf::LinSpaced(k, 0.2f, 1.5f);
+        Eigen::VectorXf w_sqrt = Eigen::VectorXf::Ones(n);
+        auto q_uk_kn = build_quantized_woodbury_uk_from_nxk(
+            Uk, sqrt_ck, w_sqrt, /*unit_weights=*/true, static_cast<double>(n),
+            FastMlmaMode::Adaptive, /*max_q_rows=*/256, /*release_src_pages=*/false, /*kn_layout=*/true);
+        auto cache_kn = gcta_gpu::create_woodbury_gpu_cache(q_uk_kn, /*include_lo_refine=*/true);
+        CHECK_TRUE(cache_kn && cache_kn->valid() && cache_kn->has_lo_refine());
+        verify_cache(q_uk_kn, *cache_kn, /*cols=*/36, /*ldG=*/192);
     }
 
     // 2. Host VRAM overflow staging (host_fallback_bytes() > 0)
@@ -1274,6 +1301,192 @@ void test_gpu_stage3_tiling_and_panels() {
     std::cout << "[PASS] GPU Stage 3 row-tiling & guarded multi-panel checks\n";
 }
 
+void test_stage4_kn_handoff_and_expand_eigh() {
+    std::mt19937 rng(2027);
+    std::normal_distribution<float> ndist(0.0f, 1.0f);
+    std::uniform_int_distribution<int> gdist(0, 2);
+
+    // 1. Direct kn_layout quantization parity against cpu layout + Stage 1/2 fast_i8 with and without missingness.
+    for (FastMlmaMode mode : {FastMlmaMode::Adaptive, FastMlmaMode::Slice2}) {
+        for (bool unit_w : {true, false}) {
+            const int n = 133, k = 160, bs = 40;
+            Eigen::MatrixXf Uk(n, k);
+            for (int j = 0; j < k; ++j)
+                for (int i = 0; i < n; ++i)
+                    Uk(i, j) = ndist(rng) * (1.0f / (1.0f + 0.05f * static_cast<float>(j)));
+            Eigen::VectorXf dk = Eigen::VectorXf::LinSpaced(k, 4.0f, 0.2f);
+            Eigen::VectorXf sqrt_ck = Eigen::VectorXf::LinSpaced(k, 0.2f, 1.2f);
+            Eigen::VectorXf w_sqrt(n);
+            if (unit_w) {
+                w_sqrt.setOnes();
+            } else {
+                for (int s = 0; s < n; ++s) w_sqrt[s] = 0.6f + 0.8f * static_cast<float>((s % 7) + 1) / 7.0f;
+            }
+            const double S_w2 = w_sqrt.cast<double>().array().square().sum();
+
+            auto q_cpu = build_quantized_woodbury_uk_from_nxk(
+                Uk, sqrt_ck, w_sqrt, unit_w, S_w2, mode, /*max_q_rows=*/256,
+                /*release_src_pages=*/false, /*kn_layout=*/false);
+            auto q_kn = build_quantized_woodbury_uk_from_nxk(
+                Uk, sqrt_ck, w_sqrt, unit_w, S_w2, mode, /*max_q_rows=*/256,
+                /*release_src_pages=*/false, /*kn_layout=*/true);
+
+            CHECK_EQ(q_cpu.tiles.size(), q_kn.tiles.size());
+            CHECK_TRUE(std::abs(q_cpu.delta_quant - q_kn.delta_quant) <=
+                       1e-6 * std::max(1e-12, std::abs(q_cpu.delta_quant)));
+            CHECK_TRUE(std::abs(q_cpu.delta_quant_2s - q_kn.delta_quant_2s) <=
+                       1e-6 * std::max(1e-12, std::abs(q_cpu.delta_quant_2s)));
+            for (size_t ti = 0; ti < q_cpu.tiles.size(); ++ti) {
+                const auto& tc = q_cpu.tiles[ti];
+                const auto& tk = q_kn.tiles[ti];
+                CHECK_EQ(tc.r_begin, tk.r_begin);
+                CHECK_EQ(tc.r_count, tk.r_count);
+                CHECK_EQ(tc.q_rows, tk.q_rows);
+                CHECK_EQ(tc.is_2slice, tk.is_2slice);
+                CHECK_EQ(tc.has_lo_refine, tk.has_lo_refine);
+                CHECK_TRUE(tk.q_is_kn_layout);
+                for (int rl = 0; rl < tc.r_count; ++rl) {
+                    CHECK_TRUE(std::abs(tc.alpha_hi[rl] - tk.alpha_hi[rl]) <= 1e-12);
+                    CHECK_TRUE(std::abs(tc.u_sum_q[rl] - tk.u_sum_q[rl]) <= 1e-12);
+                    if (tc.is_2slice || tc.has_lo_refine) {
+                        CHECK_TRUE(std::abs(tc.alpha_lo[rl] - tk.alpha_lo[rl]) <= 1e-12);
+                    }
+                    if (tc.has_lo_refine) {
+                        CHECK_TRUE(std::abs(tc.u_sum_q_2s[rl] - tk.u_sum_q_2s[rl]) <= 1e-12);
+                    }
+                }
+            }
+
+            if (gcta_gpu::has_int8_imma()) {
+                bool has_lo = false;
+                for (const auto& t : q_kn.tiles) if (t.has_lo_refine) has_lo = true;
+                q_kn.gpu_cache = gcta_gpu::create_woodbury_gpu_cache(q_kn, has_lo);
+                CHECK_TRUE(q_kn.gpu_cache && q_kn.gpu_cache->valid());
+            }
+
+            WoodburyMLMACache wb;
+            wb.Uk_f = Uk.transpose();
+            wb.ck_f = sqrt_ck.array().square().matrix();
+            wb.sqrt_ck_f = sqrt_ck;
+            wb.sigma2_eff_f = 0.85f;
+
+            const int ldG = 192;
+            HugeAlignedBuffer<int8_t> G_buf = make_huge_aligned_uninitialized<int8_t>(static_cast<size_t>(ldG) * bs);
+            std::vector<uint8_t> valid_v(bs, 1);
+            std::vector<float> mu_v(bs, 0.0f), x_norm_v(bs, 0.0f);
+            std::vector<std::vector<int>> snp_miss(bs);
+            for (int c = 0; c < bs; ++c) {
+                std::memset(G_buf.get() + static_cast<size_t>(c) * ldG, 0, ldG);
+                double sum = 0.0, ssq = 0.0;
+                for (int s = 0; s < n; ++s) {
+                    const int8_t g = static_cast<int8_t>(gdist(rng));
+                    G_buf.get()[s + static_cast<size_t>(c) * ldG] = g;
+                    sum += g;
+                }
+                if (c % 5 == 0) {
+                    snp_miss[c] = {3, 17, 99};
+                    for (int ms : snp_miss[c]) {
+                        sum -= G_buf.get()[ms + static_cast<size_t>(c) * ldG];
+                        G_buf.get()[ms + static_cast<size_t>(c) * ldG] = 0;
+                    }
+                }
+                const int n_obs = n - static_cast<int>(snp_miss[c].size());
+                const float mu = static_cast<float>(sum / std::max(1, n_obs));
+                mu_v[c] = mu;
+                for (int s = 0; s < n; ++s) {
+                    const bool is_miss = std::find(snp_miss[c].begin(), snp_miss[c].end(), s) != snp_miss[c].end();
+                    const double xc = is_miss ? 0.0 : (static_cast<double>(G_buf.get()[s + static_cast<size_t>(c) * ldG]) - mu);
+                    const double xw = xc * static_cast<double>(w_sqrt[s]);
+                    ssq += xw * xw;
+                }
+                x_norm_v[c] = static_cast<float>(ssq);
+            }
+
+            Eigen::VectorXf xvx_cpu(bs), xvx_kn(bs);
+            HugeAlignedBuffer<int32_t> P_tmp;
+            std::vector<float> sA, sB, sC;
+            std::vector<double> hi_cpu(bs), hi_kn(bs);
+            woodbury_xvx_diag_block_fast_i8(
+                wb, q_cpu, G_buf.get(), ldG, bs, valid_v, mu_v, x_norm_v, snp_miss,
+                xvx_cpu, P_tmp, sA, sB, sC, /*block_has_miss=*/true, nullptr, nullptr, 0, 0, nullptr, &hi_cpu);
+            woodbury_xvx_diag_block_fast_i8(
+                wb, q_kn, G_buf.get(), ldG, bs, valid_v, mu_v, x_norm_v, snp_miss,
+                xvx_kn, P_tmp, sA, sB, sC, /*block_has_miss=*/true, nullptr, nullptr, 0, 0, nullptr, &hi_kn);
+
+            for (int c = 0; c < bs; ++c) {
+                CHECK_TRUE(std::abs(xvx_cpu[c] - xvx_kn[c]) <= 1e-4f * std::max(1.0f, std::abs(xvx_cpu[c])));
+            }
+
+            if (mode == FastMlmaMode::Adaptive) {
+                std::vector<int> cand_idx = {0, 3, 5, 10, 19, 25, 34};
+                const int m_cand = static_cast<int>(cand_idx.size());
+                HugeAlignedBuffer<int8_t> cand_G = make_huge_aligned_uninitialized<int8_t>(static_cast<size_t>(ldG) * m_cand);
+                std::vector<float> cand_mu(m_cand), cand_xnorm(m_cand);
+                std::vector<double> cand_hi_cpu(m_cand), cand_hi_kn(m_cand);
+                std::vector<std::vector<int>> cand_miss(m_cand);
+                for (int ci = 0; ci < m_cand; ++ci) {
+                    const int c = cand_idx[ci];
+                    std::memcpy(cand_G.get() + static_cast<size_t>(ci) * ldG,
+                                G_buf.get() + static_cast<size_t>(c) * ldG, ldG);
+                    cand_mu[ci] = mu_v[c];
+                    cand_xnorm[ci] = x_norm_v[c];
+                    cand_hi_cpu[ci] = hi_cpu[c];
+                    cand_hi_kn[ci] = hi_kn[c];
+                    cand_miss[ci] = snp_miss[c];
+                }
+                std::vector<float> ref_cpu(m_cand), ref_kn(m_cand);
+                HugeAlignedBuffer<int32_t> P_hi_c, P_lo_c;
+                AlignedRawBuffer<int32_t, 64> miss_acc;
+                refine_adaptive_batch_fast_i8(
+                    wb, q_cpu, cand_G.get(), ldG, m_cand, cand_mu, cand_xnorm, cand_hi_cpu,
+                    cand_miss, /*batch_has_miss=*/true, ref_cpu,
+                    P_hi_c, P_lo_c, miss_acc, sA, sB, sC);
+                refine_adaptive_batch_fast_i8(
+                    wb, q_kn, cand_G.get(), ldG, m_cand, cand_mu, cand_xnorm, cand_hi_kn,
+                    cand_miss, /*batch_has_miss=*/true, ref_kn,
+                    P_hi_c, P_lo_c, miss_acc, sA, sB, sC);
+                for (int ci = 0; ci < m_cand; ++ci) {
+                    CHECK_TRUE(std::abs(ref_cpu[ci] - ref_kn[ci]) <= 1e-4f * std::max(1.0f, std::abs(ref_cpu[ci])));
+                }
+            }
+        }
+    }
+
+    // 2. gcta_eigh::expand_symmetric_eigh<float> accuracy check (exercises GPU deflate/Gram/comb when active)
+    {
+        const int n = 1024, k0 = 160, k_ext = 280, k_target = 260;
+        Eigen::MatrixXd M_k(n, k_ext);
+        for (int j = 0; j < k_ext; ++j)
+            for (int i = 0; i < n; ++i)
+                M_k(i, j) = static_cast<double>(ndist(rng));
+        const Eigen::HouseholderQR<Eigen::MatrixXd> qr(M_k);
+        const Eigen::MatrixXd Q_full = qr.householderQ() * Eigen::MatrixXd::Identity(n, k_ext);
+        Eigen::VectorXd lam = Eigen::VectorXd::Zero(k_ext);
+        for (int j = 0; j < k_ext; ++j) {
+            lam[j] = 100.0 * std::pow(0.985, static_cast<double>(j));
+        }
+        const Eigen::MatrixXd A = Q_full * lam.asDiagonal() * Q_full.transpose();
+        const Eigen::MatrixXf A_f = A.cast<float>();
+
+        const Eigen::MatrixXf V0 = Q_full.leftCols(k0).cast<float>();
+        const Eigen::VectorXd theta0 = lam.head(k0);
+        auto apply_mat = [&](const Eigen::Ref<const Eigen::MatrixXf>& X) -> Eigen::MatrixXf {
+            return A_f * X;
+        };
+        const auto res = gcta_eigh::expand_symmetric_eigh<float>(
+            apply_mat, V0, theta0, k_ext, k_target, /*power_iter=*/3);
+        CHECK_EQ(res.eigenvectors.rows(), n);
+        CHECK_EQ(res.eigenvectors.cols(), k_target);
+        for (int j = 0; j < k_target; ++j) {
+            CHECK_TRUE(std::abs(res.eigenvalues[j] - lam[j]) <= 2e-2 * std::max(1.0, lam[j]));
+        }
+        const Eigen::MatrixXd QtQ = res.eigenvectors.cast<double>().transpose() * res.eigenvectors.cast<double>();
+        CHECK_TRUE((QtQ - Eigen::MatrixXd::Identity(k_target, k_target)).norm() < 5e-3);
+    }
+
+    std::cout << "[PASS] Stage 4 kn-layout handoff, missingness parity, & expand_symmetric_eigh checks\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1288,6 +1501,7 @@ int main(int argc, char** argv) {
     test_fp16_conversion();
     test_gpu_lifecycle();
     test_stage3_dense_and_streaming();
+    test_stage4_kn_handoff_and_expand_eigh();
 
     gcta_gpu::GpuInitOptions opts;
     opts.mode = gcta_gpu::GpuMode::Auto;
@@ -1299,6 +1513,7 @@ int main(int argc, char** argv) {
         test_gpu_woodbury_cache();
         test_gpu_symm_tile_executor();
         test_gpu_stage3_tiling_and_panels();
+        test_stage4_kn_handoff_and_expand_eigh();
     } else {
         std::cout << "[SKIP] GPU kernel tests skipped (no active CUDA device in this build/host)\n";
         if (require_gpu) {

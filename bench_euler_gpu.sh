@@ -73,7 +73,7 @@ Options:
   --dataset <75k|150k|syn>  Dataset preset (default: 75k; override paths via BFILE/PHENO)
   --gpu-only                Run only GPU commands (skip --no-gpu baseline & A/B parity)
   --cpu-only                Run only --no-gpu CPU commands
-  --stages <1,2,3,4>        Comma-separated subset of stages to run (default: 1,2,3,4)
+  --stages <1,2,3,4|1,2,34> Comma-separated stages: 3+4 split or 34/inline fused REML+MLMA (default: 1,2,3,4)
   --no-qcovar               Omit --qcovar (6 PCs) from Stage 3 REML and Stage 4 MLMA
   --qcovar-pcs <K>          Number of leading PCs sliced for --qcovar (default: 6)
   --ref-dir <DIR>           Compare outputs against Zen4 reference dir (ref_pca/ref_reml/ref_mlma)
@@ -176,20 +176,25 @@ case "${DATASET}" in
         ;;
 esac
 
-RUN_S1=0; RUN_S2=0; RUN_S3=0; RUN_S4=0
+RUN_S1=0; RUN_S2=0; RUN_S3=0; RUN_S4=0; RUN_S34=0
 IFS=',' read -r -a _STAGE_ARR <<< "${STAGES}"
 for st in "${_STAGE_ARR[@]}"; do
     case "${st}" in
-        1|grm)  RUN_S1=1 ;;
-        2|pca)  RUN_S2=1 ;;
-        3|reml) RUN_S3=1 ;;
-        4|mlma) RUN_S4=1 ;;
-        "")     ;;
+        1|grm)     RUN_S1=1 ;;
+        2|pca)     RUN_S2=1 ;;
+        3|reml)    RUN_S3=1 ;;
+        4|mlma)    RUN_S4=1 ;;
+        34|inline) RUN_S34=1 ;;
+        "")        ;;
         *) echo "ERROR: Invalid stage '${st}' in --stages '${STAGES}'." >&2; exit 2 ;;
     esac
 done
-if [[ $((RUN_S1 + RUN_S2 + RUN_S3 + RUN_S4)) -eq 0 ]]; then
+if [[ $((RUN_S1 + RUN_S2 + RUN_S3 + RUN_S4 + RUN_S34)) -eq 0 ]]; then
     echo "ERROR: No stages selected via --stages '${STAGES}'." >&2
+    exit 2
+fi
+if [[ "${RUN_S34}" -eq 1 && ( "${RUN_S3}" -eq 1 || "${RUN_S4}" -eq 1 ) ]]; then
+    echo "ERROR: Cannot combine stage '34'/'inline' with separate '3' or '4' in --stages '${STAGES}'." >&2
     exit 2
 fi
 
@@ -623,9 +628,34 @@ if [[ "${RUN_S4}" -eq 1 ]]; then
     done
 fi
 
+if [[ "${RUN_S34}" -eq 1 ]]; then
+    echo "=== Stage 3+4 In-Memory: REML + MLMA (.grm.f16, K=${WB_K}, stream-budget=${MLMA_STREAM_BUDGET}G, qcovar=${USE_QCOVAR}) ==="
+    for v in "${VARIANTS[@]}"; do
+        set_stage_flags "${v}"
+        mlma_out="${WORK_DIR}/mlma_${v}"
+        s34_args=(mlma --bfile "${BFILE}" --grm "$(grm_prefix_for "${v}")" --grm-fp16
+            --pheno "${PHENO}" --stream-budget "${MLMA_STREAM_BUDGET}"
+            --fast --woodbury-basis "${WB_K}" --seed "${SEED}"
+            --reml-profile --mlma-profile --out "${mlma_out}")
+        if [[ "${USE_QCOVAR}" -eq 1 ]]; then
+            qc="$(qcovar_path_for "${v}")"
+            [[ "${DRY_RUN}" -eq 1 || -f "${qc}" ]] || { echo "ERROR: --qcovar file missing: ${qc} (run Stage 2 or pass QCOVAR=...)" >&2; exit 1; }
+            s34_args+=(--qcovar "${qc}")
+        fi
+        run_timed "Stage34" "${v}" "${vflags[@]}" "${s34_args[@]}"
+        if [[ "${DRY_RUN}" -eq 0 && -f "${mlma_out}.hsq" ]]; then
+            cp "${mlma_out}.hsq" "${OUT_DIR}/reml_${v}.hsq"
+            cp "${mlma_out}.hsq" "${WORK_DIR}/reml_${v}.hsq"
+        fi
+    done
+fi
+
+RUN_S3_ANY=$((RUN_S3 || RUN_S34))
+RUN_S4_ANY=$((RUN_S4 || RUN_S34))
+
 if [[ "${MODE}" == "ab" && "${DRY_RUN}" -eq 0 ]]; then
     echo "=== Numerical Parity Summary (GPU vs CPU) ==="
-    python3 - "${WORK_DIR}" "${RUN_S1}" "${RUN_S2}" "${RUN_S3}" "${RUN_S4}" <<'PY'
+    python3 - "${WORK_DIR}" "${RUN_S1}" "${RUN_S2}" "${RUN_S3_ANY}" "${RUN_S4_ANY}" <<'PY'
 import math, os, sys
 
 work, r1, r2, r3, r4 = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
@@ -695,7 +725,7 @@ if [[ -n "${REF_DIR}" && -d "${REF_DIR}" && "${DRY_RUN}" -eq 0 ]]; then
     _ref_var="${VARIANTS[0]}"
     [[ "${MODE}" == "ab" ]] && _ref_var="gpu"
     echo "=== Reference Parity Check (${_ref_var} vs ${REF_DIR}) ==="
-    python3 - "${WORK_DIR}" "${_ref_var}" "${REF_DIR}" "${RUN_S2}" "${RUN_S3}" "${RUN_S4}" <<'PY'
+    python3 - "${WORK_DIR}" "${_ref_var}" "${REF_DIR}" "${RUN_S2}" "${RUN_S3_ANY}" "${RUN_S4_ANY}" <<'PY'
 import math, os, sys
 
 work, var, ref_dir, r2, r3, r4 = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])

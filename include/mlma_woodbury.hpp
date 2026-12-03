@@ -378,7 +378,9 @@ struct QuantizedWoodburyTile {
     bool is_2slice = true;
     bool has_lo_refine = false;
     int q_lo_ld = 0;
-    HugeAlignedBuffer<int8_t> Q;                       // q_ld x n, col-major (first q_rows active)
+    bool q_is_kn_layout = false;
+    int q_kn_ld = 0;
+    HugeAlignedBuffer<int8_t> Q;                       // q_ld x n, col-major (first q_rows active), OR q_kn_ld x qr_pad4 when q_is_kn_layout
     size_t q_bytes = 0;
     HugeAlignedBuffer<int8_t> Q_lo_refine;             // q_lo_ld x n, single lo slice for Adaptive Stage 2
     size_t q_lo_bytes = 0;
@@ -973,7 +975,8 @@ inline int populate_quantized_woodbury_tiles(
     int k,
     int n,
     FastMlmaMode mode,
-    int max_q_rows = 0)
+    int max_q_rows = 0,
+    bool kn_layout = false)
 {
     int k_hi = k;
     if (mode == FastMlmaMode::Slice1) {
@@ -990,6 +993,7 @@ inline int populate_quantized_woodbury_tiles(
     }
 
     const int capped_q_rows = resolve_mlma_q_rows(max_q_rows);
+    const int n_pad64 = (n + 63) & ~63;
 
     auto push_tiles = [&](int beg, int end, bool is_2slice) {
         const int total = end - beg;
@@ -1005,10 +1009,18 @@ inline int populate_quantized_woodbury_tiles(
             t.r_count = rc;
             t.is_2slice = is_2slice;
             t.q_rows = is_2slice ? (2 * rc) : rc;
-            int q_ld = ((t.q_rows + 63) / 64) * 64;
-            if (q_ld % 4096 == 0) q_ld += 64;
-            t.q_ld = q_ld;
-            t.q_bytes = static_cast<size_t>(t.q_ld) * static_cast<size_t>(n);
+            t.q_is_kn_layout = kn_layout;
+            if (kn_layout) {
+                t.q_kn_ld = n_pad64;
+                t.q_ld = n_pad64;
+                const int qr_pad4 = (t.q_rows + 3) & ~3;
+                t.q_bytes = static_cast<size_t>(n_pad64) * static_cast<size_t>(qr_pad4);
+            } else {
+                int q_ld = ((t.q_rows + 63) / 64) * 64;
+                if (q_ld % 4096 == 0) q_ld += 64;
+                t.q_ld = q_ld;
+                t.q_bytes = static_cast<size_t>(t.q_ld) * static_cast<size_t>(n);
+            }
             t.Q = make_huge_aligned_uninitialized<int8_t>(t.q_bytes);
             if (t.q_bytes > 0 && !t.Q) {
                 LOGGER.e(0, "Failed to allocate quantized Woodbury Q tile.");
@@ -1018,8 +1030,14 @@ inline int populate_quantized_woodbury_tiles(
             t.u_sum_q.assign(static_cast<size_t>(rc), 0.0);
             if (!is_2slice && mode == FastMlmaMode::Adaptive) {
                 t.has_lo_refine = true;
-                t.q_lo_ld = q_ld;
-                t.q_lo_bytes = t.q_bytes;
+                if (kn_layout) {
+                    const int rc_pad4 = (rc + 3) & ~3;
+                    t.q_lo_ld = n_pad64;
+                    t.q_lo_bytes = static_cast<size_t>(n_pad64) * static_cast<size_t>(rc_pad4);
+                } else {
+                    t.q_lo_ld = t.q_ld;
+                    t.q_lo_bytes = t.q_bytes;
+                }
                 t.Q_lo_refine = make_huge_aligned_uninitialized<int8_t>(t.q_lo_bytes);
                 if (t.q_lo_bytes > 0 && !t.Q_lo_refine) {
                     LOGGER.e(0, "Failed to allocate quantized Woodbury Q_lo_refine tile.");
@@ -2130,7 +2148,8 @@ inline QuantizedWoodburyUk build_quantized_woodbury_uk_from_nxk(
     double S_w2,
     FastMlmaMode mode,
     int max_q_rows = 0,
-    bool release_src_pages = false)
+    bool release_src_pages = false,
+    bool kn_layout = false)
 {
     QuantizedWoodburyUk out;
     const int n = static_cast<int>(Uk_nxk.rows());
@@ -2140,13 +2159,196 @@ inline QuantizedWoodburyUk build_quantized_woodbury_uk_from_nxk(
     out.mode = mode;
     if (k <= 0 || n <= 0 || mode == FastMlmaMode::Off) return out;
 
-    const int k_hi = populate_quantized_woodbury_tiles(out, k, n, mode, max_q_rows);
+    const int k_hi = populate_quantized_woodbury_tiles(out, k, n, mode, max_q_rows, kn_layout);
     const int k_lo_cap = (mode == FastMlmaMode::Adaptive) ? k : k_hi;
 
     const float* const uk_src      = Uk_nxk.data();
     const size_t ld_uk             = static_cast<size_t>(Uk_nxk.outerStride());
     const float* const sqrt_ck_ptr = sqrt_ck_f.data();
     const float* const w_ptr       = w_sqrt.data();
+
+    #if defined(__linux__) || defined(__APPLE__)
+    const long raw_page_sz = release_src_pages ? sysconf(_SC_PAGESIZE) : 0;
+    const uintptr_t page_sz = (raw_page_sz > 0) ? static_cast<uintptr_t>(raw_page_sz) : 0;
+    auto madvise_drop_range = [&](const float* ptr, size_t elems) {
+        if (page_sz == 0 || elems == 0) return;
+        const uintptr_t beg_addr = reinterpret_cast<uintptr_t>(ptr);
+        const uintptr_t end_addr = reinterpret_cast<uintptr_t>(ptr + elems);
+        const uintptr_t page_beg = (beg_addr + page_sz - 1) & ~(page_sz - 1);
+        const uintptr_t page_end = end_addr & ~(page_sz - 1);
+        if (page_end > page_beg) {
+        #if defined(__linux__)
+            ::madvise(reinterpret_cast<void*>(page_beg), page_end - page_beg, MADV_DONTNEED);
+        #elif defined(__APPLE__)
+            ::madvise(reinterpret_cast<void*>(page_beg), page_end - page_beg, MADV_FREE);
+        #endif
+        }
+    };
+    #endif
+
+    if (kn_layout) {
+        const int n_pad64 = (n + 63) & ~63;
+        const size_t num_tiles = out.tiles.size();
+        double total_eps_sq = 0.0;
+        double total_eps_2s_sq = 0.0;
+
+        for (size_t ti = 0; ti < num_tiles; ++ti) {
+            auto& tile = out.tiles[ti];
+            const int r0 = tile.r_begin;
+            const int rc = tile.r_count;
+            const bool is_2s = tile.is_2slice;
+            const bool has_lo = tile.has_lo_refine;
+            const bool need_lo = is_2s || has_lo;
+            int8_t* const tile_q_base = tile.Q.get();
+            int8_t* const tile_qlo_base = has_lo ? tile.Q_lo_refine.get() : nullptr;
+
+            #pragma omp parallel for schedule(static) reduction(+:total_eps_sq,total_eps_2s_sq)
+            for (int rl = 0; rl < rc; ++rl) {
+                const int r = r0 + rl;
+                const float* const col = uk_src + static_cast<size_t>(r) * ld_uk;
+                uint32_t mb = 0;
+                if (unit_weights) {
+                    #pragma omp simd reduction(max:mb)
+                    for (int s = 0; s < n; ++s) {
+                        const uint32_t ab = std::bit_cast<uint32_t>(col[s]) & 0x7fffffffu;
+                        if (ab > mb) mb = ab;
+                    }
+                } else {
+                    #pragma omp simd reduction(max:mb)
+                    for (int s = 0; s < n; ++s) {
+                        const uint32_t ab = std::bit_cast<uint32_t>(col[s] * w_ptr[s]) & 0x7fffffffu;
+                        if (ab > mb) mb = ab;
+                    }
+                }
+
+                const double max_v = static_cast<double>(sqrt_ck_ptr[r])
+                                   * static_cast<double>(std::bit_cast<float>(mb));
+                double ahi_d = 0.0, alo_d = 0.0;
+                float ahi_f = 0.0f, ihi_f = 0.0f, alo_f = 0.0f, ilo_f = 0.0f;
+                if (max_v > 1.0e-30) {
+                    ahi_d = max_v / 127.0;
+                    ahi_f = static_cast<float>(ahi_d);
+                    ihi_f = static_cast<float>(1.0 / ahi_d);
+                    if (need_lo) {
+                        alo_d = ahi_d / 254.0;
+                        alo_f = static_cast<float>(alo_d);
+                        ilo_f = static_cast<float>(1.0 / alo_d);
+                    }
+                }
+                tile.alpha_hi[static_cast<size_t>(rl)] = ahi_d;
+                if (need_lo) tile.alpha_lo[static_cast<size_t>(rl)] = alo_d;
+
+                const float sck_r = sqrt_ck_ptr[r];
+                int8_t* const q_hi_dst = tile_q_base + static_cast<size_t>(rl) * static_cast<size_t>(n_pad64);
+                int8_t* const q_lo_dst = is_2s
+                    ? (tile_q_base + static_cast<size_t>(rc + rl) * static_cast<size_t>(n_pad64))
+                    : (has_lo ? (tile_qlo_base + static_cast<size_t>(rl) * static_cast<size_t>(n_pad64)) : nullptr);
+
+                int64_t sh = 0;
+                int64_t sl = 0;
+                double col_eps = 0.0;
+                double col_eps_2s = 0.0;
+
+                if (is_2s) {
+                    #pragma omp simd reduction(+:sh,sl,col_eps)
+                    for (int s = 0; s < n; ++s) {
+                        const float ws_f = unit_weights ? 1.0f : w_ptr[s];
+                        const float v    = (col[s] * ws_f) * sck_r;
+                        const float qh_f = std::min(127.0f, std::max(-127.0f, std::nearbyintf(v * ihi_f)));
+                        const float rem  = std::fmaf(-ahi_f, qh_f, v);
+                        const float ql_f = std::min(127.0f, std::max(-127.0f, std::nearbyintf(rem * ilo_f)));
+                        const int32_t qh = static_cast<int32_t>(qh_f);
+                        const int32_t ql = static_cast<int32_t>(ql_f);
+                        q_hi_dst[s] = static_cast<int8_t>(qh);
+                        q_lo_dst[s] = static_cast<int8_t>(ql);
+                        sh += static_cast<int64_t>(qh);
+                        sl += static_cast<int64_t>(ql);
+                        const float eps = std::fmaf(-alo_f, ql_f, rem);
+                        col_eps += static_cast<double>(eps * eps);
+                    }
+                    col_eps_2s = col_eps;
+                    tile.u_sum_q[static_cast<size_t>(rl)] =
+                        ahi_d * static_cast<double>(sh) + alo_d * static_cast<double>(sl);
+                } else if (has_lo) {
+                    #pragma omp simd reduction(+:sh,sl,col_eps,col_eps_2s)
+                    for (int s = 0; s < n; ++s) {
+                        const float ws_f = unit_weights ? 1.0f : w_ptr[s];
+                        const float v    = (col[s] * ws_f) * sck_r;
+                        const float qh_f = std::min(127.0f, std::max(-127.0f, std::nearbyintf(v * ihi_f)));
+                        const float rem  = std::fmaf(-ahi_f, qh_f, v);
+                        const float ql_f = std::min(127.0f, std::max(-127.0f, std::nearbyintf(rem * ilo_f)));
+                        const int32_t qh = static_cast<int32_t>(qh_f);
+                        const int32_t ql = static_cast<int32_t>(ql_f);
+                        q_hi_dst[s] = static_cast<int8_t>(qh);
+                        q_lo_dst[s] = static_cast<int8_t>(ql);
+                        sh += static_cast<int64_t>(qh);
+                        sl += static_cast<int64_t>(ql);
+                        const float eps2 = std::fmaf(-alo_f, ql_f, rem);
+                        col_eps    += static_cast<double>(rem * rem);
+                        col_eps_2s += static_cast<double>(eps2 * eps2);
+                    }
+                    tile.u_sum_q[static_cast<size_t>(rl)] = ahi_d * static_cast<double>(sh);
+                    tile.u_sum_q_2s[static_cast<size_t>(rl)] =
+                        ahi_d * static_cast<double>(sh) + alo_d * static_cast<double>(sl);
+                } else {
+                    #pragma omp simd reduction(+:sh,col_eps)
+                    for (int s = 0; s < n; ++s) {
+                        const float ws_f = unit_weights ? 1.0f : w_ptr[s];
+                        const float v    = (col[s] * ws_f) * sck_r;
+                        const float qh_f = std::min(127.0f, std::max(-127.0f, std::nearbyintf(v * ihi_f)));
+                        const int32_t qh = static_cast<int32_t>(qh_f);
+                        q_hi_dst[s] = static_cast<int8_t>(qh);
+                        sh += static_cast<int64_t>(qh);
+                        const float eps = std::fmaf(-ahi_f, qh_f, v);
+                        col_eps += static_cast<double>(eps * eps);
+                    }
+                    tile.u_sum_q[static_cast<size_t>(rl)] = ahi_d * static_cast<double>(sh);
+                }
+
+                if (n_pad64 > n) {
+                    const size_t tail = static_cast<size_t>(n_pad64 - n);
+                    std::memset(q_hi_dst + n, 0, tail);
+                    if (q_lo_dst != nullptr) std::memset(q_lo_dst + n, 0, tail);
+                }
+                total_eps_sq += col_eps;
+                total_eps_2s_sq += col_eps_2s;
+            }
+
+            const int qr_pad4 = (tile.q_rows + 3) & ~3;
+            if (qr_pad4 > tile.q_rows) {
+                std::memset(tile_q_base + static_cast<size_t>(tile.q_rows) * static_cast<size_t>(n_pad64),
+                            0, static_cast<size_t>(qr_pad4 - tile.q_rows) * static_cast<size_t>(n_pad64));
+            }
+            if (has_lo) {
+                const int rc_pad4 = (rc + 3) & ~3;
+                if (rc_pad4 > rc) {
+                    std::memset(tile_qlo_base + static_cast<size_t>(rc) * static_cast<size_t>(n_pad64),
+                                0, static_cast<size_t>(rc_pad4 - rc) * static_cast<size_t>(n_pad64));
+                }
+            }
+
+            #if defined(__linux__) || defined(__APPLE__)
+            if (release_src_pages) {
+                if (ld_uk == static_cast<size_t>(n)) {
+                    madvise_drop_range(uk_src + static_cast<size_t>(r0) * ld_uk,
+                                       static_cast<size_t>(rc) * ld_uk);
+                } else {
+                    for (int rl = 0; rl < rc; ++rl) {
+                        madvise_drop_range(uk_src + static_cast<size_t>(r0 + rl) * ld_uk,
+                                           static_cast<size_t>(n));
+                    }
+                }
+            }
+            #endif
+        }
+
+        const double norm_denom = (n > 1) ? (S_w2 * static_cast<double>(n - 1) / static_cast<double>(n)) : S_w2;
+        out.delta_quant = (norm_denom > 0.0) ? (total_eps_sq / norm_denom) : 0.0;
+        out.delta_quant_2s = (mode == FastMlmaMode::Adaptive && norm_denom > 0.0)
+            ? (total_eps_2s_sq / norm_denom)
+            : out.delta_quant;
+        return out;
+    }
 
     // Phase 1: unit-stride SIMD max_abs over each contiguous n-length column of Uk_nxk.
     std::vector<float> max_abs_raw(static_cast<size_t>(k), 0.0f);
@@ -2223,25 +2425,6 @@ inline QuantizedWoodburyUk build_quantized_woodbury_uk_from_nxk(
         std::min<size_t>(kSlabBudgetBytes / sizeof(float),
                          static_cast<size_t>(max_rc) * static_cast<size_t>(n)));
     AlignedRawBuffer<float, 64> slab_rc_s(max_slab_elems);
-
-    #if defined(__linux__) || defined(__APPLE__)
-    const long raw_page_sz = release_src_pages ? sysconf(_SC_PAGESIZE) : 0;
-    const uintptr_t page_sz = (raw_page_sz > 0) ? static_cast<uintptr_t>(raw_page_sz) : 0;
-    auto madvise_drop_range = [&](const float* ptr, size_t elems) {
-        if (page_sz == 0 || elems == 0) return;
-        const uintptr_t beg_addr = reinterpret_cast<uintptr_t>(ptr);
-        const uintptr_t end_addr = reinterpret_cast<uintptr_t>(ptr + elems);
-        const uintptr_t page_beg = (beg_addr + page_sz - 1) & ~(page_sz - 1);
-        const uintptr_t page_end = end_addr & ~(page_sz - 1);
-        if (page_end > page_beg) {
-        #if defined(__linux__)
-            ::madvise(reinterpret_cast<void*>(page_beg), page_end - page_beg, MADV_DONTNEED);
-        #elif defined(__APPLE__)
-            ::madvise(reinterpret_cast<void*>(page_beg), page_end - page_beg, MADV_FREE);
-        #endif
-        }
-    };
-    #endif
 
     const float* const ahi_base = alpha_hi_f.data();
     const float* const ihi_base = inv_hi_f.data();
@@ -2460,12 +2643,69 @@ inline QuantizedWoodburyUk build_quantized_woodbury_uk_from_nxk(
     return std::min(bs, sub_u * 64);
 }
 
+inline void convert_quantized_woodbury_kn_to_cpu_layout(QuantizedWoodburyUk& q_uk)
+{
+    const int n = q_uk.n;
+    if (n <= 0) return;
+    auto transpose_kn_to_cpu = [&](const int8_t* src_kn, int kn_ld, int rows, int dst_ld, int8_t* dst_col) {
+        constexpr int kBlk = 64;
+        const int n_rb = (rows + kBlk - 1) / kBlk;
+        const int n_sb = (n + kBlk - 1) / kBlk;
+        #pragma omp parallel for collapse(2) schedule(static) if (static_cast<size_t>(n) * rows >= 65536)
+        for (int rb_i = 0; rb_i < n_rb; ++rb_i) {
+            for (int sb_i = 0; sb_i < n_sb; ++sb_i) {
+                const int r0 = rb_i * kBlk;
+                const int s0 = sb_i * kBlk;
+                const int rb = std::min(kBlk, rows - r0);
+                const int sb = std::min(kBlk, n - s0);
+                alignas(64) int8_t blk[kBlk][kBlk];
+                for (int dr = 0; dr < rb; ++dr) {
+                    std::memcpy(blk[dr], src_kn + s0 + static_cast<size_t>(r0 + dr) * static_cast<size_t>(kn_ld),
+                                static_cast<size_t>(sb));
+                }
+                for (int ds = 0; ds < sb; ++ds) {
+                    int8_t* dst = dst_col + r0 + static_cast<size_t>(s0 + ds) * static_cast<size_t>(dst_ld);
+                    for (int dr = 0; dr < rb; ++dr) {
+                        dst[dr] = blk[dr][ds];
+                    }
+                }
+            }
+        }
+    };
+    for (auto& tile : q_uk.tiles) {
+        if (!tile.q_is_kn_layout) continue;
+        const int kn_ld = tile.q_kn_ld;
+        int cpu_ld = ((tile.q_rows + 63) / 64) * 64;
+        if (cpu_ld % 4096 == 0) cpu_ld += 64;
+        const size_t cpu_bytes = static_cast<size_t>(cpu_ld) * static_cast<size_t>(n);
+        HugeAlignedBuffer<int8_t> new_Q = make_huge_aligned_uninitialized<int8_t>(cpu_bytes);
+        if (!new_Q) LOGGER.e(0, "Failed to allocate CPU Q layout buffer during fallback.");
+        transpose_kn_to_cpu(tile.Q.get(), kn_ld, tile.q_rows, cpu_ld, new_Q.get());
+        tile.Q = std::move(new_Q);
+        tile.q_ld = cpu_ld;
+        tile.q_bytes = cpu_bytes;
+
+        if (tile.has_lo_refine && tile.Q_lo_refine) {
+            HugeAlignedBuffer<int8_t> new_Q_lo = make_huge_aligned_uninitialized<int8_t>(cpu_bytes);
+            if (!new_Q_lo) LOGGER.e(0, "Failed to allocate CPU Q_lo_refine layout buffer during fallback.");
+            transpose_kn_to_cpu(tile.Q_lo_refine.get(), kn_ld, tile.r_count, cpu_ld, new_Q_lo.get());
+            tile.Q_lo_refine = std::move(new_Q_lo);
+            tile.q_lo_ld = cpu_ld;
+            tile.q_lo_bytes = cpu_bytes;
+        }
+        tile.q_is_kn_layout = false;
+        tile.q_kn_ld = 0;
+    }
+}
+
 inline void zero_pad_geno_i8_tail(int8_t* G, int ldG, int n, int cols) noexcept
 {
     if (G == nullptr || cols <= 0 || n <= 0) return;
+    const int n_pad64 = (n + 63) & ~63;
     const int n_pad16 = (n + 15) & ~15;
-    if (n_pad16 <= n || ldG < n_pad16) return;
-    const size_t tail = static_cast<size_t>(n_pad16 - n);
+    const int pad_end = (ldG >= n_pad64) ? n_pad64 : n_pad16;
+    if (pad_end <= n || ldG < pad_end) return;
+    const size_t tail = static_cast<size_t>(pad_end - n);
     #pragma omp parallel for schedule(static) if (cols >= 64)
     for (int c = 0; c < cols; ++c) {
         std::memset(G + static_cast<size_t>(c) * static_cast<size_t>(ldG) + n, 0, tail);
@@ -2700,11 +2940,20 @@ inline void woodbury_xvx_diag_block_fast_i8(
                         }
                     } else {
                         std::memset(ma, 0, static_cast<size_t>(qr) * sizeof(int32_t));
-                        for (int s : miss_list) {
-                            const int8_t* const q_col = q_base + static_cast<size_t>(s) * static_cast<size_t>(q_ld);
-                            #pragma omp simd
-                            for (int q = 0; q < qr; ++q) {
-                                ma[q] += static_cast<int32_t>(q_col[q]);
+                        if (tile.q_is_kn_layout) {
+                            const size_t q_kn_stride = static_cast<size_t>(tile.q_kn_ld);
+                            for (int s : miss_list) {
+                                for (int q = 0; q < qr; ++q) {
+                                    ma[q] += static_cast<int32_t>(q_base[static_cast<size_t>(s) + static_cast<size_t>(q) * q_kn_stride]);
+                                }
+                            }
+                        } else {
+                            for (int s : miss_list) {
+                                const int8_t* const q_col = q_base + static_cast<size_t>(s) * static_cast<size_t>(q_ld);
+                                #pragma omp simd
+                                for (int q = 0; q < qr; ++q) {
+                                    ma[q] += static_cast<int32_t>(q_col[q]);
+                                }
                             }
                         }
                         if (tile.is_2slice) {
@@ -2743,11 +2992,11 @@ inline void woodbury_xvx_diag_block_fast_i8(
         }
     };
 
-    const int n_pad16 = (n + 15) & ~15;
-    if (q_uk.gpu_cache && q_uk.gpu_cache->valid() && ldG >= n_pad16) {
+    const int n_pad64 = (n + 63) & ~63;
+    if (q_uk.gpu_cache && q_uk.gpu_cache->valid() && ldG >= n_pad64) {
         zero_pad_geno_i8_tail(const_cast<int8_t*>(G_block_i8), ldG, n, bs);
         const size_t overflow_q_vram = (q_uk.gpu_cache->host_fallback_bytes() > 0)
-            ? static_cast<size_t>(n_pad16) * static_cast<size_t>((max_qr_all + 3) & ~3)
+            ? static_cast<size_t>(n_pad64) * static_cast<size_t>((max_qr_all + 3) & ~3)
             : 0ULL;
         const int kSnpTileGpu = woodbury_gpu_tile_cols(
             bs, ldG, static_cast<size_t>(max_ldP_all), 2ULL, q_uk.gpu_cache->vram_bytes(),
@@ -2791,6 +3040,8 @@ inline void woodbury_xvx_diag_block_fast_i8(
             }
         }
     }
+
+    convert_quantized_woodbury_kn_to_cpu_layout(const_cast<QuantizedWoodburyUk&>(q_uk));
 
     // Keep P_i32 strictly within the L3-derived budget (see resolve_mlma_p_budget_bytes):
     // expanding P_i32 to cover `bs` in 1 pass overflows L3 across all ~N/KC inner-K
@@ -2986,13 +3237,23 @@ inline void refine_adaptive_batch_fast_i8(
                     }
                 } else {
                     std::memset(ma_hi, 0, static_cast<size_t>(2 * rc) * sizeof(int32_t));
-                    for (int s : cand_miss[static_cast<size_t>(g_idx)]) {
-                        const int8_t* const qh_s = q_hi_base + static_cast<size_t>(s) * static_cast<size_t>(q_hi_ld);
-                        const int8_t* const ql_s = q_lo_base + static_cast<size_t>(s) * static_cast<size_t>(q_lo_ld);
-                        #pragma omp simd
-                        for (int rl = 0; rl < rc; ++rl) {
-                            ma_hi[rl] += static_cast<int32_t>(qh_s[rl]);
-                            ma_lo[rl] += static_cast<int32_t>(ql_s[rl]);
+                    if (tile.q_is_kn_layout) {
+                        const size_t q_kn_stride = static_cast<size_t>(tile.q_kn_ld);
+                        for (int s : cand_miss[static_cast<size_t>(g_idx)]) {
+                            for (int rl = 0; rl < rc; ++rl) {
+                                ma_hi[rl] += static_cast<int32_t>(q_hi_base[static_cast<size_t>(s) + static_cast<size_t>(rl) * q_kn_stride]);
+                                ma_lo[rl] += static_cast<int32_t>(q_lo_base[static_cast<size_t>(s) + static_cast<size_t>(rl) * q_kn_stride]);
+                            }
+                        }
+                    } else {
+                        for (int s : cand_miss[static_cast<size_t>(g_idx)]) {
+                            const int8_t* const qh_s = q_hi_base + static_cast<size_t>(s) * static_cast<size_t>(q_hi_ld);
+                            const int8_t* const ql_s = q_lo_base + static_cast<size_t>(s) * static_cast<size_t>(q_lo_ld);
+                            #pragma omp simd
+                            for (int rl = 0; rl < rc; ++rl) {
+                                ma_hi[rl] += static_cast<int32_t>(qh_s[rl]);
+                                ma_lo[rl] += static_cast<int32_t>(ql_s[rl]);
+                            }
                         }
                     }
                     #pragma omp simd reduction(+:tile_sq)
@@ -3008,11 +3269,11 @@ inline void refine_adaptive_batch_fast_i8(
         }
     };
 
-    const int n_pad16 = (n + 15) & ~15;
-    if (q_uk.gpu_cache && q_uk.gpu_cache->valid() && q_uk.gpu_cache->has_lo_refine() && ldG >= n_pad16) {
+    const int n_pad64 = (n + 63) & ~63;
+    if (q_uk.gpu_cache && q_uk.gpu_cache->valid() && q_uk.gpu_cache->has_lo_refine() && ldG >= n_pad64) {
         zero_pad_geno_i8_tail(const_cast<int8_t*>(cand_G_ptr), ldG, n, m_cand);
         const size_t overflow_q_vram = (q_uk.gpu_cache->host_fallback_bytes() > 0)
-            ? static_cast<size_t>(n_pad16) * static_cast<size_t>((max_refine_rc + 3) & ~3)
+            ? static_cast<size_t>(n_pad64) * static_cast<size_t>((max_refine_rc + 3) & ~3)
             : 0ULL;
         const int kBatchColsGpu = woodbury_gpu_tile_cols(
             m_cand, ldG, max_refine_ldP, 4ULL, q_uk.gpu_cache->vram_bytes(), 4096, 0, overflow_q_vram);
@@ -3058,6 +3319,8 @@ inline void refine_adaptive_batch_fast_i8(
             return;
         }
     }
+
+    convert_quantized_woodbury_kn_to_cpu_layout(const_cast<QuantizedWoodburyUk&>(q_uk));
 
     const auto t_cpu_ref0 = prof ? Clock::now() : Clock::time_point{};
     for (int c0 = 0; c0 < m_cand; c0 += kBatchCols) {

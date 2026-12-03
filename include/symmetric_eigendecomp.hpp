@@ -1378,10 +1378,65 @@ EighResultT<Scalar> expand_symmetric_eigh(
     if (k_ext > n)
         throw std::invalid_argument("expand_symmetric_eigh: k_ext exceeds n.");
 
+    auto gemm_tn_cols = [&](const Mat& A, const Mat& B_mat, Mat& C_mat) {
+        if constexpr (std::is_same_v<Scalar, float>) {
+            const uint64_t flops2 = static_cast<uint64_t>(A.cols()) *
+                                    static_cast<uint64_t>(B_mat.cols()) *
+                                    static_cast<uint64_t>(A.rows()) * 2ULL;
+            if (gcta_gpu::is_active() && flops2 >= (32ULL << 20) &&
+                A.rows() <= std::numeric_limits<int>::max() &&
+                A.cols() <= std::numeric_limits<int>::max() &&
+                B_mat.cols() <= std::numeric_limits<int>::max()) {
+                C_mat.resize(A.cols(), B_mat.cols());
+                if (gcta_gpu::gemm_f32_colmajor_host(
+                        'T', 'N',
+                        static_cast<int>(A.cols()), static_cast<int>(B_mat.cols()), static_cast<int>(A.rows()),
+                        1.0f,
+                        A.data(), static_cast<int>(A.outerStride()),
+                        B_mat.data(), static_cast<int>(B_mat.outerStride()),
+                        0.0f,
+                        C_mat.data(), static_cast<int>(C_mat.outerStride()))) {
+                    return;
+                }
+            }
+        }
+        C_mat.noalias() = A.transpose() * B_mat;
+    };
+
     auto deflate = [&](Eigen::Ref<Mat> Ym, int reps) {
+        Mat C(k0, m);
         for (int rep = 0; rep < reps; ++rep) {
-            const Mat C = V0.transpose() * Ym;   // k0 x m
-            Ym.noalias() -= V0 * C;
+            bool gpu_done = false;
+            if constexpr (std::is_same_v<Scalar, float>) {
+                const uint64_t flops2 = static_cast<uint64_t>(k0) *
+                                        static_cast<uint64_t>(m) *
+                                        static_cast<uint64_t>(n) * 2ULL;
+                if (gcta_gpu::is_active() && flops2 >= (32ULL << 20) &&
+                    n <= std::numeric_limits<int>::max() &&
+                    V0.outerStride() <= std::numeric_limits<int>::max() &&
+                    Ym.outerStride() <= std::numeric_limits<int>::max()) {
+                    if (gcta_gpu::gemm_f32_colmajor_host(
+                            'T', 'N', k0, m, n,
+                            1.0f,
+                            V0.data(), static_cast<int>(V0.outerStride()),
+                            Ym.data(), static_cast<int>(Ym.outerStride()),
+                            0.0f,
+                            C.data(), static_cast<int>(C.outerStride())) &&
+                        gcta_gpu::gemm_f32_colmajor_host(
+                            'N', 'N', n, m, k0,
+                            -1.0f,
+                            V0.data(), static_cast<int>(V0.outerStride()),
+                            C.data(), static_cast<int>(C.outerStride()),
+                            1.0f,
+                            Ym.data(), static_cast<int>(Ym.outerStride()))) {
+                        gpu_done = true;
+                    }
+                }
+            }
+            if (!gpu_done) {
+                C.noalias() = V0.transpose() * Ym;   // k0 x m
+                Ym.noalias() -= V0 * C;
+            }
         }
     };
     auto orthonormalize = [&](Eigen::Ref<Mat> Ym) {
@@ -1466,7 +1521,8 @@ EighResultT<Scalar> expand_symmetric_eigh(
         col[j] = theta0[j];
     }
     {
-        const Mat V0tKQ1 = V0.transpose() * KQ1;
+        Mat V0tKQ1;
+        gemm_tn_cols(V0, KQ1, V0tKQ1);
         detail::assign_rect_to_double_parallel<Scalar>(V0tKQ1, B.topRightCorner(k0, m));
     }
     {
@@ -1492,8 +1548,38 @@ EighResultT<Scalar> expand_symmetric_eigh(
     EighResultT<Scalar> result;
     result.eigenvalues = w.head(k_target);
     result.eigenvectors.resize(n, k_target);
-    result.eigenvectors.noalias()  = V0 * Z_top;
-    result.eigenvectors.noalias() += Q1 * Z_bot;
+    bool comb_gpu = false;
+    if constexpr (std::is_same_v<Scalar, float>) {
+        const uint64_t flops2 = static_cast<uint64_t>(n) *
+                                static_cast<uint64_t>(k_target) *
+                                static_cast<uint64_t>(k_ext) * 2ULL;
+        if (gcta_gpu::is_active() && flops2 >= (32ULL << 20) &&
+            n <= std::numeric_limits<int>::max() &&
+            V0.outerStride() <= std::numeric_limits<int>::max() &&
+            Q1.outerStride() <= std::numeric_limits<int>::max() &&
+            result.eigenvectors.outerStride() <= std::numeric_limits<int>::max()) {
+            if (gcta_gpu::gemm_f32_colmajor_host(
+                    'N', 'N', n, k_target, k0,
+                    1.0f,
+                    V0.data(), static_cast<int>(V0.outerStride()),
+                    Z_top.data(), static_cast<int>(Z_top.outerStride()),
+                    0.0f,
+                    result.eigenvectors.data(), static_cast<int>(result.eigenvectors.outerStride())) &&
+                gcta_gpu::gemm_f32_colmajor_host(
+                    'N', 'N', n, k_target, m,
+                    1.0f,
+                    Q1.data(), static_cast<int>(Q1.outerStride()),
+                    Z_bot.data(), static_cast<int>(Z_bot.outerStride()),
+                    1.0f,
+                    result.eigenvectors.data(), static_cast<int>(result.eigenvectors.outerStride()))) {
+                comb_gpu = true;
+            }
+        }
+    }
+    if (!comb_gpu) {
+        result.eigenvectors.noalias()  = V0 * Z_top;
+        result.eigenvectors.noalias() += Q1 * Z_bot;
+    }
     return result;
 }
 

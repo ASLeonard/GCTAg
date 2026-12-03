@@ -5,6 +5,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -542,6 +545,42 @@ public:
     }
 
 private:
+    static bool is_file_mostly_page_cached(int fd, uint64_t start_off, uint64_t end_off) noexcept {
+#if defined(__linux__)
+        if (fd < 0 || end_off <= start_off) return false;
+        const long raw_ps = ::sysconf(_SC_PAGESIZE);
+        if (raw_ps <= 0) return false;
+        const uint64_t ps = static_cast<uint64_t>(raw_ps);
+        const uint64_t p_beg = start_off / ps;
+        const uint64_t p_end = (end_off - 1ULL) / ps;
+        const uint64_t n_pages = (p_end >= p_beg) ? (p_end - p_beg + 1ULL) : 0ULL;
+        if (n_pages == 0) return false;
+
+        constexpr uint64_t kSamples = 64ULL;
+        const uint64_t n_probe = std::min<uint64_t>(kSamples, n_pages);
+        uint64_t resident = 0;
+        for (uint64_t i = 0; i < n_probe; ++i) {
+            const uint64_t p_idx = (n_probe <= 1)
+                ? p_beg
+                : (p_beg + (i * (n_pages - 1ULL)) / (n_probe - 1ULL));
+            const off_t off = static_cast<off_t>(p_idx * ps);
+            void* mapped = ::mmap(nullptr, static_cast<size_t>(ps), PROT_READ, MAP_SHARED, fd, off);
+            if (mapped == MAP_FAILED) return false;
+            unsigned char vec = 0;
+            const int rc = ::mincore(mapped, static_cast<size_t>(ps), &vec);
+            (void)::munmap(mapped, static_cast<size_t>(ps));
+            if (rc != 0) return false;
+            if ((vec & 1u) != 0u) ++resident;
+        }
+        return resident * 5ULL >= n_probe * 4ULL;  // >= 80% cached
+#else
+        (void)fd;
+        (void)start_off;
+        (void)end_off;
+        return false;
+#endif
+    }
+
     void init_slots_and_start(size_t max_slot_bytes) {
         if (chunks_.empty()) {
             eof_ = true;
@@ -551,11 +590,22 @@ private:
         try {
 #if defined(__linux__) && defined(O_DIRECT)
             uint64_t total_read_bytes = 0;
+            uint64_t min_off = std::numeric_limits<uint64_t>::max();
+            uint64_t max_end = 0;
             for (const auto& c : chunks_) {
                 total_read_bytes += static_cast<uint64_t>(c.second);
+                const uint64_t cbeg = static_cast<uint64_t>(std::max<off_t>(0, c.first));
+                const uint64_t cend = cbeg + static_cast<uint64_t>(c.second);
+                min_off = std::min(min_off, cbeg);
+                max_end = std::max(max_end, cend);
             }
             const char* const dio_env = std::getenv("GCTA_IO_DIRECT");
-            const bool allow_direct = (dio_env == nullptr || std::strcmp(dio_env, "0") != 0);
+            bool allow_direct = (dio_env == nullptr || std::strcmp(dio_env, "0") != 0);
+            if (allow_direct && dio_env == nullptr &&
+                total_read_bytes >= (64ULL << 20) && max_end > min_off &&
+                is_file_mostly_page_cached(fd_, min_off, max_end)) {
+                allow_direct = false;
+            }
             if (allow_direct && total_read_bytes >= (64ULL << 20) && !path_.empty()) {
                 int hw_threads = 1;
 #ifdef _OPENMP

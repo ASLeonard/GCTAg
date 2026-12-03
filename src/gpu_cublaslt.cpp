@@ -279,9 +279,9 @@ bool ensure_blas_handle(GpuContext& c) noexcept {
         clear_cuda_sticky_error();
         return false;
     }
-    // Strictly IEEE-754 FP32 (never TF32) so Cholesky-QR / Gram / rotate match CPU BLAS accuracy.
+    // CUBLAS_DEFAULT_MATH uses full IEEE-754 FP32 FMA (TF32 requires CUBLAS_TF32_TENSOR_OP_MATH).
     if (cublasSetStream(h, c.default_stream) != CUBLAS_STATUS_SUCCESS ||
-        cublasSetMathMode(h, CUBLAS_PEDANTIC_MATH) != CUBLAS_STATUS_SUCCESS) {
+        cublasSetMathMode(h, CUBLAS_DEFAULT_MATH) != CUBLAS_STATUS_SUCCESS) {
         cublasDestroy(h);
         clear_cuda_sticky_error();
         return false;
@@ -604,9 +604,17 @@ bool gemm_fp32_colmajor_dev_impl(
     if (m <= 0 || n <= 0 || k <= 0) return true;
     const cublasOperation_t op_a = (transA == 'T' || transA == 't') ? CUBLAS_OP_T : CUBLAS_OP_N;
     const cublasOperation_t op_b = (transB == 'T' || transB == 't') ? CUBLAS_OP_T : CUBLAS_OP_N;
-    return run_cublaslt_matmul(
-        CUBLAS_COMPUTE_32F_PEDANTIC, CUDA_R_32F, CUDA_R_32F, CUDA_R_32F, CUDA_R_32F,
-        op_a, op_b, m, n, k, &alpha, A_dev, lda, B_dev, ldb, &beta, C_dev, ldc, stream);
+    if (run_cublaslt_matmul(
+            CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_32F, CUDA_R_32F, CUDA_R_32F,
+            op_a, op_b, m, n, k, &alpha, A_dev, lda, B_dev, ldb, &beta, C_dev, ldc, stream)) {
+        return true;
+    }
+    const float zero_f32 = 0.0f;
+    return run_padded_edge_matmul(
+        CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_32F, CUDA_R_32F, 4, 4, 4,
+        op_a, op_b, m, n, k,
+        &alpha, A_dev, lda, B_dev, ldb, &beta, C_dev, ldc,
+        beta == 0.0f, &zero_f32, stream);
 }
 
 bool gemm_strip_tn(
@@ -1415,16 +1423,42 @@ namespace {
 void transpose_q_to_kn_pad16(
     const int8_t* src_col, int q_ld, int qr, int n, int n_pad16, int qr_pad4, int8_t* dst_kn)
 {
-    const size_t total = static_cast<size_t>(n_pad16) * qr_pad4;
-    #pragma omp parallel for schedule(static) if (total >= 65536)
-    for (int r = 0; r < qr_pad4; ++r) {
-        int8_t* __restrict__ col = dst_kn + static_cast<size_t>(r) * n_pad16;
-        if (r >= qr) {
-            std::memset(col, 0, n_pad16);
-        } else {
-            for (int s = 0; s < n; ++s) col[s] = src_col[r + static_cast<size_t>(s) * q_ld];
-            if (n_pad16 > n) std::memset(col + n, 0, n_pad16 - n);
+    if (qr > 0 && n > 0) {
+        constexpr int kBlk = 64;
+        const int n_rb = (qr + kBlk - 1) / kBlk;
+        const int n_sb = (n + kBlk - 1) / kBlk;
+        const size_t work_elems = static_cast<size_t>(n) * static_cast<size_t>(qr);
+        #pragma omp parallel for collapse(2) schedule(static) if (work_elems >= 65536)
+        for (int rb_i = 0; rb_i < n_rb; ++rb_i) {
+            for (int sb_i = 0; sb_i < n_sb; ++sb_i) {
+                const int r0 = rb_i * kBlk;
+                const int s0 = sb_i * kBlk;
+                const int rb = std::min(kBlk, qr - r0);
+                const int sb = std::min(kBlk, n - s0);
+                alignas(64) int8_t blk[kBlk][kBlk];
+                for (int ds = 0; ds < sb; ++ds) {
+                    const int8_t* __restrict__ scol = src_col + r0 + static_cast<size_t>(s0 + ds) * q_ld;
+                    for (int dr = 0; dr < rb; ++dr) {
+                        blk[dr][ds] = scol[dr];
+                    }
+                }
+                for (int dr = 0; dr < rb; ++dr) {
+                    std::memcpy(dst_kn + s0 + static_cast<size_t>(r0 + dr) * n_pad16,
+                                blk[dr], static_cast<size_t>(sb));
+                }
+            }
         }
+    }
+    if (n_pad16 > n && qr > 0) {
+        const size_t tail = static_cast<size_t>(n_pad16 - n);
+        #pragma omp parallel for schedule(static) if (static_cast<size_t>(qr) * tail >= 16384)
+        for (int r = 0; r < qr; ++r) {
+            std::memset(dst_kn + n + static_cast<size_t>(r) * n_pad16, 0, tail);
+        }
+    }
+    if (qr_pad4 > qr && n_pad16 > 0) {
+        std::memset(dst_kn + static_cast<size_t>(qr) * n_pad16, 0,
+                    static_cast<size_t>(qr_pad4 - qr) * static_cast<size_t>(n_pad16));
     }
 }
 
@@ -1675,6 +1709,8 @@ std::shared_ptr<WoodburyGpuCache> create_woodbury_gpu_cache(const QuantizedWoodb
 
 namespace {
 
+constexpr int kSyrkRowBlock = 16384;
+
 inline int compute_row_tile_size(int n, size_t bytes_per_row, size_t avail_after_fixed, int cap_rows = 0) noexcept {
     if (n <= 0 || bytes_per_row == 0) return 0;
     const size_t raw = avail_after_fixed / bytes_per_row;
@@ -1699,8 +1735,9 @@ bool syrk_lower_tiled_dev(
 {
     const float one = 1.0f;
     const float zero = 0.0f;
-    for (int r0 = 0; r0 < m; r0 += tile_rows) {
-        const int rb = std::min(tile_rows, m - r0);
+    const int eff_tile = std::min(tile_rows, kSyrkRowBlock);
+    for (int r0 = 0; r0 < m; r0 += eff_tile) {
+        const int rb = std::min(eff_tile, m - r0);
         if (!copy_2d_sync_stream(Y_tile_dev.data(), rb, Y_host + r0, ldY, rb, k, cudaMemcpyHostToDevice, s)) {
             sync_and_clear(s);
             return false;
@@ -1820,8 +1857,12 @@ struct CholeskyQrGpuSession::Impl {
     bool active = false;
     DeviceBuffer<float> G_f_dev;
     DeviceBuffer<float> Y_dev;
+    DeviceBuffer<float> spotrf_work_dev;
+    DeviceBuffer<int> spotrf_info_dev;
 
     void release() noexcept {
+        spotrf_work_dev.reset();
+        spotrf_info_dev.reset();
         Y_dev.reset();
         G_f_dev.reset();
         m = 0;
@@ -1902,11 +1943,15 @@ bool CholeskyQrGpuSession::compute_gram_lower(const float* Y_host, int ldY, floa
     const float one = 1.0f;
     const float zero = 0.0f;
     if (impl_->resident) {
-        if (cublasSsyrk(c.blas_handle, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T,
-                        impl_->k, impl_->m, &one, impl_->Y_dev.data(), impl_->m,
-                        &zero, impl_->G_f_dev.data(), impl_->k) != CUBLAS_STATUS_SUCCESS) {
-            sync_and_clear(s);
-            return false;
+        for (int r0 = 0; r0 < impl_->m; r0 += kSyrkRowBlock) {
+            const int rb = std::min(kSyrkRowBlock, impl_->m - r0);
+            const float beta = (r0 == 0) ? zero : one;
+            if (cublasSsyrk(c.blas_handle, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T,
+                            impl_->k, rb, &one, impl_->Y_dev.data() + r0, impl_->m,
+                            &beta, impl_->G_f_dev.data(), impl_->k) != CUBLAS_STATUS_SUCCESS) {
+                sync_and_clear(s);
+                return false;
+            }
         }
     } else {
         if (!syrk_lower_tiled_dev(c.blas_handle, s, impl_->m, impl_->k, Y_host, ldY,
@@ -1922,6 +1967,61 @@ bool CholeskyQrGpuSession::compute_gram_lower(const float* Y_host, int ldY, floa
         return false;
     }
     return true;
+}
+
+int CholeskyQrGpuSession::try_spotrf_and_apply_resident(int* spotrf_info) {
+    if (spotrf_info) *spotrf_info = -1;
+    if (!impl_ || !impl_->active || !impl_->resident || !spotrf_info) return -1;
+
+    GpuContext& c = ctx();
+    std::lock_guard<std::mutex> lk(c.dense_mu);
+    if (!ensure_blas_handle(c) || !ensure_solver_handle(c)) return -1;
+
+    int lwork = 0;
+    if (cusolverDnSpotrf_bufferSize(c.solver_handle, CUBLAS_FILL_MODE_LOWER,
+                                    impl_->k, impl_->G_f_dev.data(), impl_->k, &lwork) != CUSOLVER_STATUS_SUCCESS) {
+        clear_cuda_sticky_error();
+        return -1;
+    }
+    const size_t work_elems = static_cast<size_t>(std::max(1, lwork));
+    if (work_elems > impl_->spotrf_work_dev.size()) {
+        const size_t extra = work_elems * sizeof(float) +
+                             (impl_->spotrf_info_dev.size() == 0 ? sizeof(int) : 0);
+        if (extra > current_avail_vram_bytes() || !impl_->spotrf_work_dev.try_allocate(work_elems)) {
+            return -1;
+        }
+    }
+    if (impl_->spotrf_info_dev.size() == 0 && !impl_->spotrf_info_dev.try_allocate(1)) {
+        return -1;
+    }
+
+    cudaStream_t s = c.default_stream;
+    const cusolverStatus_t st = cusolverDnSpotrf(
+        c.solver_handle, CUBLAS_FILL_MODE_LOWER, impl_->k,
+        impl_->G_f_dev.data(), impl_->k,
+        impl_->spotrf_work_dev.data(), lwork, impl_->spotrf_info_dev.data());
+    int h_info = -1;
+    if (st != CUSOLVER_STATUS_SUCCESS ||
+        !cuda_ok(cudaMemcpyAsync(&h_info, impl_->spotrf_info_dev.data(), sizeof(int), cudaMemcpyDeviceToHost, s)) ||
+        !cuda_ok(cudaStreamSynchronize(s)) ||
+        h_info < 0) {
+        sync_and_clear(s);
+        return -1;
+    }
+    *spotrf_info = h_info;
+    if (h_info > 0) return 1;
+
+    const float one = 1.0f;
+    if (cublasStrsm(c.blas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER,
+                    CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
+                    impl_->m, impl_->k, &one,
+                    impl_->G_f_dev.data(), impl_->k,
+                    impl_->Y_dev.data(), impl_->m) != CUBLAS_STATUS_SUCCESS ||
+        !cuda_ok(cudaStreamSynchronize(s))) {
+        sync_and_clear(s);
+        return -1;
+    }
+    return 0;
 }
 
 bool CholeskyQrGpuSession::apply_inv_chol_right(const float* L_f_host, int ldL, float* Y_host, int ldY) {
@@ -2006,7 +2106,7 @@ bool syrk_lower_tn_f32_host(int k, int m, const float* A, int ldA, float* G_lowe
     const size_t g_bytes = g_elems * sizeof(float);
     if (avail <= g_bytes) return false;
 
-    const int rb = compute_row_tile_size(m, static_cast<size_t>(k) * sizeof(float), avail - g_bytes);
+    const int rb = compute_row_tile_size(m, static_cast<size_t>(k) * sizeof(float), avail - g_bytes, kSyrkRowBlock);
     if (rb <= 0) return false;
 
     DeviceBuffer<float> G_dev, A_dev;
@@ -2075,6 +2175,70 @@ bool dpotrf_lower_f64_host(int k, double* G_lower, int ldG, int* lapack_info) {
             sync_and_clear(s);
             return false;
         }
+    }
+    return true;
+}
+
+bool qr_thin_q_f32_host(int m, int k, float* A, int ldA) {
+    if (!is_active() || m < k || k <= 0 || !A || ldA < m) return false;
+    GpuContext& c = ctx();
+    std::lock_guard<std::mutex> lk(c.dense_mu);
+    if (!ensure_solver_handle(c)) return false;
+
+    const size_t a_elems = static_cast<size_t>(m) * static_cast<size_t>(k);
+    const size_t base_bytes = (a_elems + static_cast<size_t>(k)) * sizeof(float) + sizeof(int);
+    if (base_bytes >= current_avail_vram_bytes()) return false;
+
+    DeviceBuffer<float> A_dev, tau_dev, work_dev;
+    DeviceBuffer<int> info_dev;
+    if (!A_dev.try_allocate(a_elems) ||
+        !tau_dev.try_allocate(static_cast<size_t>(k)) ||
+        !info_dev.try_allocate(1)) {
+        return false;
+    }
+
+    int lwork_geqrf = 0, lwork_orgqr = 0;
+    if (cusolverDnSgeqrf_bufferSize(c.solver_handle, m, k, A_dev.data(), m, &lwork_geqrf) != CUSOLVER_STATUS_SUCCESS ||
+        cusolverDnSorgqr_bufferSize(c.solver_handle, m, k, k, A_dev.data(), m, tau_dev.data(), &lwork_orgqr) != CUSOLVER_STATUS_SUCCESS) {
+        clear_cuda_sticky_error();
+        return false;
+    }
+    const int lwork = std::max({1, lwork_geqrf, lwork_orgqr});
+    const size_t work_bytes = static_cast<size_t>(lwork) * sizeof(float);
+    if (work_bytes > current_avail_vram_bytes() || !work_dev.try_allocate(static_cast<size_t>(lwork))) {
+        return false;
+    }
+
+    cudaStream_t s = c.default_stream;
+    if (!copy_2d_sync_stream(A_dev.data(), m, A, ldA, m, k, cudaMemcpyHostToDevice, s)) {
+        sync_and_clear(s);
+        return false;
+    }
+
+    int h_info = -1;
+    if (cusolverDnSgeqrf(c.solver_handle, m, k, A_dev.data(), m, tau_dev.data(),
+                         work_dev.data(), lwork, info_dev.data()) != CUSOLVER_STATUS_SUCCESS ||
+        !cuda_ok(cudaMemcpyAsync(&h_info, info_dev.data(), sizeof(int), cudaMemcpyDeviceToHost, s)) ||
+        !cuda_ok(cudaStreamSynchronize(s)) ||
+        h_info != 0) {
+        sync_and_clear(s);
+        return false;
+    }
+
+    h_info = -1;
+    if (cusolverDnSorgqr(c.solver_handle, m, k, k, A_dev.data(), m, tau_dev.data(),
+                         work_dev.data(), lwork, info_dev.data()) != CUSOLVER_STATUS_SUCCESS ||
+        !cuda_ok(cudaMemcpyAsync(&h_info, info_dev.data(), sizeof(int), cudaMemcpyDeviceToHost, s)) ||
+        !cuda_ok(cudaStreamSynchronize(s)) ||
+        h_info != 0) {
+        sync_and_clear(s);
+        return false;
+    }
+
+    if (!copy_2d_sync_stream(A, ldA, A_dev.data(), m, m, k, cudaMemcpyDeviceToHost, s) ||
+        !cuda_ok(cudaStreamSynchronize(s))) {
+        sync_and_clear(s);
+        return false;
     }
     return true;
 }
@@ -2258,12 +2422,14 @@ CholeskyQrGpuSession& CholeskyQrGpuSession::operator=(CholeskyQrGpuSession&&) no
 bool CholeskyQrGpuSession::begin(int, int, const float*, int) { return false; }
 bool CholeskyQrGpuSession::is_resident() const noexcept { return false; }
 bool CholeskyQrGpuSession::compute_gram_lower(const float*, int, float*, int) { return false; }
+int CholeskyQrGpuSession::try_spotrf_and_apply_resident(int*) { return -1; }
 bool CholeskyQrGpuSession::apply_inv_chol_right(const float*, int, float*, int) { return false; }
 bool CholeskyQrGpuSession::finish(float*, int) { return false; }
 void CholeskyQrGpuSession::release() noexcept {}
 
 bool syrk_lower_tn_f32_host(int, int, const float*, int, float*, int) { return false; }
 bool dpotrf_lower_f64_host(int, double*, int, int*) { return false; }
+bool qr_thin_q_f32_host(int, int, float*, int) { return false; }
 bool gram_upper_f32_host(int, int, const float*, int, const float*, int, float*, int) { return false; }
 bool syevd_upper_f32_host(int, float*, int, float*) { return false; }
 bool syevd_upper_f64_host(int, double*, int, double*) { return false; }

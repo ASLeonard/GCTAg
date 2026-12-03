@@ -937,16 +937,51 @@ void test_stage3_dense_and_streaming() {
             CHECK_TRUE((QtQ - Eigen::MatrixXd::Identity(k, k)).norm() < 5e-4);
         }
 
-        // Ill-conditioned matrix triggering shifted Cholesky recovery.
+        // Ill-conditioned matrix triggering shifted Cholesky recovery without Householder (kappa ~ 5e4).
         {
-            Eigen::MatrixXf Y_bad = Y0;
-            Y_bad.col(1) = Y_bad.col(0) + 1e-7f * Y_bad.col(1);
+            Eigen::MatrixXf Q_base = Y0;
+            CHECK_EQ(gcta_cholesky_qr_thin_Q(m, k, Q_base.data(), m, &G_ws, &Gf_ws, 2), 0);
+            Eigen::MatrixXf Y_ill = Q_base;
+            for (int j = 0; j < k; ++j) {
+                const float scale = static_cast<float>(std::pow(10.0, -4.7 * static_cast<double>(j) / k));
+                Y_ill.col(j) *= scale;
+            }
+            // Rotate right singular space so every column has ~unit norm before scaling but kappa stays ~5e4.
+            Eigen::MatrixXf R_mix = Eigen::MatrixXf::Zero(k, k);
+            for (int j = 0; j < k; ++j) {
+                R_mix(j, j) = 1.0f;
+                R_mix(j, (j + 1) % k) = 0.99f;
+            }
+            Y_ill = (Y_ill * R_mix).eval();
             CholeskyQrStats stats{};
-            const int rc = gcta_cholesky_qr_thin_Q(m, k, Y_bad.data(), m, &G_ws, &Gf_ws, 2, &stats);
+            const int rc = gcta_cholesky_qr_thin_Q(m, k, Y_ill.data(), m, &G_ws, &Gf_ws, 1, &stats);
             CHECK_EQ(rc, 0);
-            CHECK_TRUE(stats.shifted >= 1 || stats.householder >= 1);
-            const Eigen::MatrixXd QtQ = Y_bad.cast<double>().transpose() * Y_bad.cast<double>();
+            CHECK_TRUE(stats.shifted >= 1);
+            CHECK_EQ(stats.householder, 0);
+            const Eigen::MatrixXd QtQ = Y_ill.cast<double>().transpose() * Y_ill.cast<double>();
             CHECK_TRUE((QtQ - Eigen::MatrixXd::Identity(k, k)).norm() < 5e-4);
+        }
+
+        // Exact rank-deficient matrix (zero column) -> 2 shifts then Householder fallback.
+        {
+            Eigen::MatrixXf Y_zero = Y0;
+            Y_zero.col(3).setZero();
+            CholeskyQrStats stats{};
+            const int rc = gcta_cholesky_qr_thin_Q(m, k, Y_zero.data(), m, &G_ws, &Gf_ws, 1, &stats);
+            CHECK_EQ(rc, 0);
+            CHECK_EQ(stats.householder, 1);
+            const Eigen::MatrixXd QtQ = Y_zero.cast<double>().transpose() * Y_zero.cast<double>();
+            CHECK_TRUE((QtQ - Eigen::MatrixXd::Identity(k, k)).norm() < 5e-4);
+        }
+
+        // Direct gcta_qr_thin_Q float check (GPU cusolverDnSgeqrf/orgqr when active, LAPACKE otherwise).
+        {
+            const int k_qr = 200;
+            Eigen::MatrixXf Y_hh = Y0.leftCols(k_qr);
+            Y_hh.col(5) = Y_hh.col(0);
+            CHECK_EQ(gcta_qr_thin_Q(m, k_qr, Y_hh.data(), m), 0);
+            const Eigen::MatrixXd QtQ = Y_hh.cast<double>().transpose() * Y_hh.cast<double>();
+            CHECK_TRUE((QtQ - Eigen::MatrixXd::Identity(k_qr, k_qr)).norm() < 5e-4);
         }
     }
 
@@ -1088,6 +1123,39 @@ void test_gpu_stage3_tiling_and_panels() {
         int bad_info = 0;
         CHECK_TRUE(gcta_gpu::dpotrf_lower_f64_host(k, G_bad.data(), k, &bad_info));
         CHECK_TRUE(bad_info > 0);
+    }
+
+    // Resident CholeskyQrGpuSession + try_spotrf_and_apply_resident (SPD + non-SPD fallback)
+    {
+        const int n = 1024, k = 280;
+        Eigen::MatrixXf Q_res(n, k);
+        for (int j = 0; j < k; ++j)
+            for (int i = 0; i < n; ++i)
+                Q_res(i, j) = ndist(rng);
+        gcta_gpu::CholeskyQrGpuSession sess;
+        CHECK_TRUE(sess.begin(n, k, Q_res.data(), n));
+        CHECK_TRUE(sess.is_resident());
+        Eigen::MatrixXf G_f(k, k);
+        CHECK_TRUE(sess.compute_gram_lower(Q_res.data(), n, G_f.data(), k));
+        int sp_info = -1;
+        CHECK_EQ(sess.try_spotrf_and_apply_resident(&sp_info), 0);
+        CHECK_EQ(sp_info, 0);
+        CHECK_TRUE(sess.finish(Q_res.data(), n));
+        const Eigen::MatrixXd QtQ = Q_res.cast<double>().transpose() * Q_res.cast<double>();
+        CHECK_TRUE((QtQ - Eigen::MatrixXd::Identity(k, k)).norm() < 5e-4);
+
+        // Non-SPD check: duplicate column -> try_spotrf_and_apply_resident returns 1 (sp_info > 0)
+        Eigen::MatrixXf Q_dup(n, k);
+        for (int j = 0; j < k; ++j)
+            for (int i = 0; i < n; ++i)
+                Q_dup(i, j) = ndist(rng);
+        Q_dup.col(2) = Q_dup.col(0);
+        CHECK_TRUE(sess.begin(n, k, Q_dup.data(), n));
+        CHECK_TRUE(sess.compute_gram_lower(Q_dup.data(), n, G_f.data(), k));
+        int sp_dup_info = -1;
+        CHECK_EQ(sess.try_spotrf_and_apply_resident(&sp_dup_info), 1);
+        CHECK_TRUE(sp_dup_info > 0);
+        sess.release();
     }
 
     // Force row-tiled CholeskyQrGpuSession, gram_upper_f32_host, and rotate_basis_f32_host via vram_limit_gb.

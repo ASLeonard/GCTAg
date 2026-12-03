@@ -451,6 +451,13 @@ inline int gcta_qr_thin_Q(gcta_blas_int m, gcta_blas_int k, double* A, gcta_blas
 }
 
 inline int gcta_qr_thin_Q(gcta_blas_int m, gcta_blas_int k, float* A, gcta_blas_int lda) {
+    if (gcta_gpu::is_active() && m >= k && k >= 128 &&
+        m <= std::numeric_limits<int>::max() && lda <= std::numeric_limits<int>::max()) {
+        if (gcta_gpu::qr_thin_q_f32_host(
+                static_cast<int>(m), static_cast<int>(k), A, static_cast<int>(lda))) {
+            return 0;
+        }
+    }
     Eigen::VectorXf tau(k);
     int info = gcta_sgeqrf(m, k, A, lda, tau.data());
     if (info != 0) return info;
@@ -552,7 +559,7 @@ inline void extract_upper_f2d(
 }
 
 inline int dpotrf_for_cholqr(int lapack_cap, gcta_blas_int k, double* G) {
-    if (gcta_gpu::has_fast_fp64() && k >= 1024 && k <= std::numeric_limits<int>::max()) {
+    if (gcta_gpu::is_active() && k >= 1024 && k <= std::numeric_limits<int>::max()) {
         int gpu_info = -1;
         if (gcta_gpu::dpotrf_lower_f64_host(static_cast<int>(k), G, static_cast<int>(k), &gpu_info)) {
             return gpu_info;
@@ -948,7 +955,8 @@ inline int gcta_cholesky_qr_thin_Q(gcta_blas_int m, gcta_blas_int k, float* Y, g
             const int stats_passes_init = stats ? stats->passes : 0;
             const int stats_shifted_init = stats ? stats->shifted : 0;
             bool gpu_failed = false;
-            bool used_shift = false;
+            int shifts_used = 0;
+            bool prev_shifted = false;
             int max_passes = base_passes;
             for (int pass = 0; pass < max_passes; ++pass) {
                 if (stats) ++stats->passes;
@@ -956,30 +964,42 @@ inline int gcta_cholesky_qr_thin_Q(gcta_blas_int m, gcta_blas_int k, float* Y, g
                     gpu_failed = true;
                     break;
                 }
+                if (gpu_qr.is_resident()) {
+                    int sp_info = -1;
+                    const int sp_rc = gpu_qr.try_spotrf_and_apply_resident(&sp_info);
+                    if (sp_rc == 0) {
+                        prev_shifted = false;
+                        continue;
+                    }
+                    if (sp_rc < 0) {
+                        gpu_failed = true;
+                        break;
+                    }
+                }
                 gcta_cpu_detail::copy_lower_f2d(k, G_f.data(), G.data());
                 const int info = gcta_cpu_detail::dpotrf_for_cholqr(lapack_cap, k, G.data());
                 if (info != 0) {
-                    if (pass == 0) {
+                    if ((pass == 0 || prev_shifted) && shifts_used < 2) {
                         const int sh_info = gcta_cpu_detail::try_shifted_dpotrf(m, k, G_f.data(), G.data(), lapack_cap);
                         if (sh_info == 0) {
-                            used_shift = true;
+                            ++shifts_used;
+                            prev_shifted = true;
                             if (stats) ++stats->shifted;
-                            max_passes = base_passes + 1;
+                            max_passes = std::max(max_passes, pass + 3);
                         } else {
                             if (stats) ++stats->householder;
                             gpu_qr.release();
                             return gcta_qr_thin_Q(m, k, Y, ldY);
                         }
-                    } else if (used_shift && pass == 1) {
+                    } else if (prev_shifted) {
                         if (stats) ++stats->householder;
-                        if (!gpu_qr.is_resident()) {
-                            // Y on host holds Y_1 (same column space as Y_0).
-                        }
                         gpu_qr.release();
                         return gcta_qr_thin_Q(m, k, Y, ldY);
                     } else {
                         break;
                     }
+                } else {
+                    prev_shifted = false;
                 }
                 gcta_cpu_detail::copy_lower_d2f(k, G.data(), G_f.data());
                 if (!gpu_qr.apply_inv_chol_right(G_f.data(), static_cast<int>(k), Y, static_cast<int>(ldY))) {
@@ -999,7 +1019,8 @@ inline int gcta_cholesky_qr_thin_Q(gcta_blas_int m, gcta_blas_int k, float* Y, g
         }
     }
 
-    bool used_shift = false;
+    int shifts_used = 0;
+    bool prev_shifted = false;
     int max_passes = base_passes;
     for (int pass = 0; pass < max_passes; ++pass) {
         if (stats) ++stats->passes;
@@ -1007,25 +1028,27 @@ inline int gcta_cholesky_qr_thin_Q(gcta_blas_int m, gcta_blas_int k, float* Y, g
         gcta_cpu_detail::copy_lower_f2d(k, G_f.data(), G.data());
         const int info = gcta_cpu_detail::dpotrf_for_cholqr(lapack_cap, k, G.data());
         if (info != 0) {
-            if (pass == 0) {
+            if ((pass == 0 || prev_shifted) && shifts_used < 2) {
                 const int sh_info = gcta_cpu_detail::try_shifted_dpotrf(m, k, G_f.data(), G.data(), lapack_cap);
                 if (sh_info == 0) {
-                    used_shift = true;
+                    ++shifts_used;
+                    prev_shifted = true;
                     if (stats) ++stats->shifted;
-                    max_passes = base_passes + 1;
+                    max_passes = std::max(max_passes, pass + 3);
                 } else {
                     if (stats) ++stats->householder;
                     return gcta_qr_thin_Q(m, k, Y, ldY);
                 }
-            } else if (used_shift && pass == 1) {
-                // Shifted pass-0 Y_1 is not orthonormal yet; unshifted pass-1 failure
-                // indicates genuine rank deficiency or extreme ill-conditioning.
+            } else if (prev_shifted) {
+                // After 2 shifted passes, failure on unshifted polish indicates genuine rank deficiency.
                 if (stats) ++stats->householder;
                 return gcta_qr_thin_Q(m, k, Y, ldY);
             } else {
                 // Previous unshifted pass already produced an orthonormal Q; skip refinement.
                 break;
             }
+        } else {
+            prev_shifted = false;
         }
         if (!gcta_cpu_detail::apply_lower_chol_inv_right(m, k, G.data(), G_f.data(), Y, ldY)) {
             if (stats) ++stats->householder;

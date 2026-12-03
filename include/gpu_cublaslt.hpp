@@ -221,6 +221,7 @@ public:
     bool begin(int m, int k, const float* Y_host, int ldY);
     bool is_resident() const noexcept;
     bool compute_gram_lower(const float* Y_host, int ldY, float* G_f_host, int ldG);
+    int try_spotrf_and_apply_resident(int* spotrf_info);
     bool apply_inv_chol_right(const float* L_f_host, int ldL, float* Y_host, int ldY);
     bool finish(float* Y_host, int ldY);
     void release() noexcept;
@@ -232,6 +233,7 @@ private:
 
 bool syrk_lower_tn_f32_host(int k, int m, const float* A, int ldA, float* G_lower, int ldG);
 bool dpotrf_lower_f64_host(int k, double* G_lower, int ldG, int* lapack_info);
+bool qr_thin_q_f32_host(int m, int k, float* A, int ldA);
 bool gram_upper_f32_host(
     int n, int k, const float* A, int ldA, const float* C, int ldC, float* B_out, int ldB);
 bool syevd_upper_f32_host(int k, float* B_in_Z_out, int ldBZ, float* w_asc_out);

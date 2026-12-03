@@ -217,6 +217,28 @@ inline void form_upper_gram_double(
     const Eigen::Index n = A.rows();
     const Eigen::Index k = A.cols();
     B.resize(k, k);
+    if constexpr (std::is_same_v<Scalar, float>) {
+        if (gcta_gpu::is_active() && k >= 256 &&
+            static_cast<uint64_t>(n) * static_cast<uint64_t>(k) * static_cast<uint64_t>(k) >= (32ULL << 20)) {
+            Eigen::MatrixXf B_f(k, k);
+            if (gcta_gpu::gram_upper_f32_host(
+                    static_cast<int>(n), static_cast<int>(k),
+                    A.data(), static_cast<int>(A.outerStride()),
+                    C.data(), static_cast<int>(C.outerStride()),
+                    B_f.data(), static_cast<int>(k))) {
+                #pragma omp parallel for schedule(guided) if (k >= 128)
+                for (Eigen::Index j = 0; j < k; ++j) {
+                    const float* __restrict__ src = B_f.col(j).data();
+                    double* __restrict__ dst = B.col(j).data();
+                    #pragma omp simd
+                    for (Eigen::Index i = 0; i <= j; ++i) {
+                        dst[i] = static_cast<double>(src[i]);
+                    }
+                }
+                return;
+            }
+        }
+    }
     if constexpr (std::is_same_v<Scalar, double>) {
         B.noalias() = A.transpose() * C;
     } else if (k < 512) {
@@ -289,6 +311,16 @@ inline void form_upper_gram_float(
     const Eigen::Index n = A.rows();
     const Eigen::Index k = A.cols();
     B_f.resize(k, k);
+    if (gcta_gpu::is_active() && k >= 256 &&
+        static_cast<uint64_t>(n) * static_cast<uint64_t>(k) * static_cast<uint64_t>(k) >= (32ULL << 20)) {
+        if (gcta_gpu::gram_upper_f32_host(
+                static_cast<int>(n), static_cast<int>(k),
+                A.data(), static_cast<int>(A.outerStride()),
+                C.data(), static_cast<int>(C.outerStride()),
+                B_f.data(), static_cast<int>(k))) {
+            return;
+        }
+    }
     if (k < 512) {
         B_f.noalias() = A.transpose() * C;
         return;
@@ -418,7 +450,22 @@ inline void rotate_basis_inplace(
     Mat Z_s = cast_or_reverse_block_parallel<Scalar>(Z, k_target, reverse_Z_cols);
     Z.resize(0, 0);
 
-    if (static_cast<size_t>(n) * static_cast<size_t>(k_target) * sizeof(Scalar) <= (64ULL << 20)) {
+    int gpu_done_rows = 0;
+    if constexpr (std::is_same_v<Scalar, float>) {
+        if (gcta_gpu::is_active() && k_ext >= 256 && k_target >= 256 &&
+            static_cast<uint64_t>(n) * static_cast<uint64_t>(k_ext) * static_cast<uint64_t>(k_target) >= (32ULL << 20)) {
+            if (gcta_gpu::rotate_basis_f32_host(
+                    n, k_ext, k_target,
+                    Q.data(), n, Z_s.data(), k_ext, &gpu_done_rows)) {
+                if (!keep_trailing_cols && k_target < k_ext) {
+                    Q.conservativeResize(Eigen::NoChange, k_target);
+                }
+                return;
+            }
+        }
+    }
+
+    if (gpu_done_rows == 0 && static_cast<size_t>(n) * static_cast<size_t>(k_target) * sizeof(Scalar) <= (64ULL << 20)) {
         Mat Q_new(n, k_target);
         const gcta_blas_int ldQ = static_cast<gcta_blas_int>(n);
         const gcta_blas_int ldZ = static_cast<gcta_blas_int>(k_ext);
@@ -451,7 +498,7 @@ inline void rotate_basis_inplace(
     const gcta_blas_int ldQ = static_cast<gcta_blas_int>(n);
     const gcta_blas_int ldZ = static_cast<gcta_blas_int>(k_ext);
 
-    for (int r0 = 0; r0 < n; r0 += kSlabRows) {
+    for (int r0 = gpu_done_rows; r0 < n; r0 += kSlabRows) {
         const int rb = std::min(kSlabRows, n - r0);
         if constexpr (std::is_same_v<Scalar, float>) {
             cblas_sgemm(CblasColMajor, CblasNoTrans, CblasNoTrans,
@@ -493,7 +540,14 @@ inline void eigh_upper_asc_d(Eigen::MatrixXd& B, Eigen::VectorXd& w, Eigen::Matr
     ScopedBlasThreadCap cap(eigh_threads);
 
     bool solved = false;
-    if (k < 32766) {
+    if (gcta_gpu::is_active() && k >= 256) {
+        Z.resize(0, 0);
+        if (gcta_gpu::syevd_upper_f64_host(k, B.data(), k, w.data())) {
+            Z.swap(B);
+            solved = true;
+        }
+    }
+    if (!solved && k < 32766) {
         Z.resize(0, 0);
         const int info_d = gcta_dsyevd(static_cast<gcta_blas_int>(k), B.data(),
                                        static_cast<gcta_blas_int>(k), w.data());
@@ -527,7 +581,14 @@ inline void eigh_upper_asc_f(Eigen::MatrixXf& B_f, Eigen::VectorXd& w, Eigen::Ma
     ScopedBlasThreadCap cap(eigh_threads);
 
     bool solved = false;
-    if (k < 32766) {
+    if (gcta_gpu::is_active() && k >= 256) {
+        Z_f.resize(0, 0);
+        if (gcta_gpu::syevd_upper_f32_host(k, B_f.data(), k, w_f.data())) {
+            Z_f.swap(B_f);
+            solved = true;
+        }
+    }
+    if (!solved && k < 32766) {
         Z_f.resize(0, 0);
         const int info_d = gcta_ssyevd(static_cast<gcta_blas_int>(k), B_f.data(),
                                        static_cast<gcta_blas_int>(k), w_f.data());
@@ -667,7 +728,7 @@ power_iterate_rr_pair(
     constexpr bool has_prec = supports_precision_flag<MatVecApply, Mat>();
     const bool bf16_default =
         std::is_same_v<Scalar, float> && has_prec &&
-        ((GCTA_HAS_AOCL_BF16_GEMM != 0) || gcta_gpu::has_fp16_hmma());
+        (gcta_cpu_has_aocl_bf16_gemm() || gcta_gpu::has_fp16_hmma());
     const int power_qr_passes = (opts.qr_power_passes > 0)
         ? opts.qr_power_passes
         : (bf16_default ? 1 : 2);
@@ -1349,7 +1410,7 @@ EighResultT<Scalar> expand_symmetric_eigh(
         const bool bf16_sketch =
             std::is_same_v<Scalar, float> &&
             detail::supports_precision_flag<MatVecApply, Mat>() &&
-            ((GCTA_HAS_AOCL_BF16_GEMM != 0) || gcta_gpu::has_fp16_hmma());
+            (gcta_cpu_has_aocl_bf16_gemm() || gcta_gpu::has_fp16_hmma());
         const double ritz_tol =
             std::is_same_v<Scalar, float> ? (bf16_sketch ? 2e-2 : 5e-3) : 1e-8;
         const Eigen::VectorXd expect = theta0.cwiseProduct(g);

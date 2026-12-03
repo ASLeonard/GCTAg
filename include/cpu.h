@@ -551,10 +551,21 @@ inline void extract_upper_f2d(
     }
 }
 
+inline int dpotrf_for_cholqr(int lapack_cap, gcta_blas_int k, double* G) {
+    if (gcta_gpu::has_fast_fp64() && k >= 1024 && k <= std::numeric_limits<int>::max()) {
+        int gpu_info = -1;
+        if (gcta_gpu::dpotrf_lower_f64_host(static_cast<int>(k), G, static_cast<int>(k), &gpu_info)) {
+            return gpu_info;
+        }
+    }
+    ScopedBlasThreadCap cap(lapack_cap);
+    return gcta_dpotrf(k, G, k);
+}
+
 // Shifted Cholesky recovery (Fukaya et al. 2020): attempts dpotrf(G_f + s*I)
 // with up to 3 escalating diagonal shifts s before giving up to Householder QR.
 inline int try_shifted_dpotrf(
-    gcta_blas_int m, gcta_blas_int k, const float* G_f, double* G) noexcept
+    gcta_blas_int m, gcta_blas_int k, const float* G_f, double* G, int lapack_cap = 0) noexcept
 {
     double trace_G = 0.0;
     double max_diag = 0.0;
@@ -579,7 +590,7 @@ inline int try_shifted_dpotrf(
         for (gcta_blas_int j = 0; j < k; ++j) {
             G[j + static_cast<size_t>(j) * k] += cur_s;
         }
-        if (gcta_dpotrf(k, G, k) == 0) {
+        if (dpotrf_for_cholqr(lapack_cap, k, G) == 0) {
             return 0;
         }
         if (cur_s >= s_cap) {
@@ -832,6 +843,11 @@ inline int gcta_cholesky_qr_thin_Q(gcta_blas_int m, gcta_blas_int k, float* Y, g
 
     const int base_passes = std::clamp(min_passes, 1, 2);
     const int lapack_cap = (k >= 512) ? std::min(omp_get_max_threads(), 48) : 0;
+    const bool want_gpu_qr =
+        gcta_gpu::is_active() && k >= 256 &&
+        m <= std::numeric_limits<int>::max() && k <= std::numeric_limits<int>::max() &&
+        ldY <= std::numeric_limits<int>::max() &&
+        (static_cast<uint64_t>(m) * static_cast<uint64_t>(k) * static_cast<uint64_t>(k) >= (32ULL << 20));
 
     // Sketched CholeskyQR (sCholeskyQR): strictly opt-in via qr_mode == Sketched.
     const bool try_sketched = (qr_mode == CholeskyQrMode::Sketched) && (k >= 64 && m >= 3 * k);
@@ -842,37 +858,143 @@ inline int gcta_cholesky_qr_thin_Q(gcta_blas_int m, gcta_blas_int k, float* Y, g
         if (s >= 2 * k && s < m) {
             Eigen::MatrixXf W(s, k);
             gcta_cpu_detail::build_osnap_sketch(m, k, s, Y, ldY, W.data(), s);
-            cblas_ssyrk(CblasColMajor, CblasLower, CblasTrans, k, s, 1.0f, W.data(), s, 0.0f, G_f.data(), k);
+            if (!want_gpu_qr ||
+                !gcta_gpu::syrk_lower_tn_f32_host(
+                    static_cast<int>(k), static_cast<int>(s),
+                    W.data(), static_cast<int>(s), G_f.data(), static_cast<int>(k))) {
+                cblas_ssyrk(CblasColMajor, CblasLower, CblasTrans, k, s, 1.0f, W.data(), s, 0.0f, G_f.data(), k);
+            }
             W.resize(0, 0);
             gcta_cpu_detail::copy_lower_f2d(k, G_f.data(), G.data());
 
-            int sk_info = 0;
-            {
-                ScopedBlasThreadCap cap(lapack_cap);
-                sk_info = gcta_dpotrf(k, G.data(), k);
+            const int sk_info = gcta_cpu_detail::dpotrf_for_cholqr(lapack_cap, k, G.data());
+            if (sk_info == 0) {
+                gcta_gpu::CholeskyQrGpuSession sk_gpu;
+                bool use_sk_gpu = want_gpu_qr && sk_gpu.begin(static_cast<int>(m), static_cast<int>(k), Y, static_cast<int>(ldY));
+                bool sk_ok = false;
+                if (use_sk_gpu) {
+                    gcta_cpu_detail::copy_lower_d2f(k, G.data(), G_f.data());
+                    if (sk_gpu.apply_inv_chol_right(G_f.data(), static_cast<int>(k), Y, static_cast<int>(ldY))) {
+                        sk_ok = true;
+                    } else {
+                        use_sk_gpu = false;
+                        if (sk_gpu.is_resident()) {
+                            sk_gpu.release();
+                            sk_ok = gcta_cpu_detail::apply_lower_chol_inv_right(m, k, G.data(), G_f.data(), Y, ldY);
+                        } else {
+                            sk_gpu.release();
+                            // Row-tiled apply failed partway: restore/skip sketched shortcut and run standard loop.
+                            sk_ok = false;
+                        }
+                    }
+                } else {
+                    sk_ok = gcta_cpu_detail::apply_lower_chol_inv_right(m, k, G.data(), G_f.data(), Y, ldY);
+                }
+
+                if (sk_ok) {
+                    if (stats) ++stats->passes;
+                    if (base_passes == 1) {
+                        if (!use_sk_gpu || sk_gpu.finish(Y, static_cast<int>(ldY))) {
+                            return 0;
+                        }
+                    } else {
+                        // Pass 1: 1 exact full-m unshifted polish pass.
+                        if (stats) ++stats->passes;
+                        bool gram_ok = false;
+                        if (use_sk_gpu) {
+                            gram_ok = sk_gpu.compute_gram_lower(Y, static_cast<int>(ldY), G_f.data(), static_cast<int>(k));
+                            if (!gram_ok) {
+                                use_sk_gpu = false;
+                                if (!sk_gpu.finish(Y, static_cast<int>(ldY))) {
+                                    sk_gpu.release();
+                                }
+                            }
+                        }
+                        if (!use_sk_gpu) {
+                            cblas_ssyrk(CblasColMajor, CblasLower, CblasTrans, k, m, 1.0f, Y, ldY, 0.0f, G_f.data(), k);
+                            gram_ok = true;
+                        }
+                        if (gram_ok) {
+                            gcta_cpu_detail::copy_lower_f2d(k, G_f.data(), G.data());
+                            const int p1_info = gcta_cpu_detail::dpotrf_for_cholqr(lapack_cap, k, G.data());
+                            if (p1_info == 0) {
+                                if (use_sk_gpu) {
+                                    gcta_cpu_detail::copy_lower_d2f(k, G.data(), G_f.data());
+                                    if (sk_gpu.apply_inv_chol_right(G_f.data(), static_cast<int>(k), Y, static_cast<int>(ldY)) &&
+                                        sk_gpu.finish(Y, static_cast<int>(ldY))) {
+                                        return 0;
+                                    }
+                                    if (!sk_gpu.is_resident()) {
+                                        // Y on host still holds orthonormal Pass-0 Q if non-resident trsm failed early.
+                                    }
+                                    sk_gpu.release();
+                                } else if (gcta_cpu_detail::apply_lower_chol_inv_right(m, k, G.data(), G_f.data(), Y, ldY)) {
+                                    return 0;
+                                }
+                            } else if (use_sk_gpu) {
+                                // Sync Y_1 back to host before falling through to standard shifted/CPU recovery.
+                                if (!sk_gpu.finish(Y, static_cast<int>(ldY))) sk_gpu.release();
+                            }
+                        }
+                    }
+                }
             }
-            if (sk_info == 0 &&
-                gcta_cpu_detail::apply_lower_chol_inv_right(m, k, G.data(), G_f.data(), Y, ldY)) {
+        }
+    }
+
+    if (want_gpu_qr) {
+        gcta_gpu::CholeskyQrGpuSession gpu_qr;
+        if (gpu_qr.begin(static_cast<int>(m), static_cast<int>(k), Y, static_cast<int>(ldY))) {
+            const int stats_passes_init = stats ? stats->passes : 0;
+            const int stats_shifted_init = stats ? stats->shifted : 0;
+            bool gpu_failed = false;
+            bool used_shift = false;
+            int max_passes = base_passes;
+            for (int pass = 0; pass < max_passes; ++pass) {
                 if (stats) ++stats->passes;
-                if (base_passes == 1) {
-                    return 0;
+                if (!gpu_qr.compute_gram_lower(Y, static_cast<int>(ldY), G_f.data(), static_cast<int>(k))) {
+                    gpu_failed = true;
+                    break;
                 }
-                // Pass 1: 1 exact full-m unshifted polish pass.
-                if (stats) ++stats->passes;
-                cblas_ssyrk(CblasColMajor, CblasLower, CblasTrans, k, m, 1.0f, Y, ldY, 0.0f, G_f.data(), k);
                 gcta_cpu_detail::copy_lower_f2d(k, G_f.data(), G.data());
-                int p1_info = 0;
-                {
-                    ScopedBlasThreadCap cap(lapack_cap);
-                    p1_info = gcta_dpotrf(k, G.data(), k);
+                const int info = gcta_cpu_detail::dpotrf_for_cholqr(lapack_cap, k, G.data());
+                if (info != 0) {
+                    if (pass == 0) {
+                        const int sh_info = gcta_cpu_detail::try_shifted_dpotrf(m, k, G_f.data(), G.data(), lapack_cap);
+                        if (sh_info == 0) {
+                            used_shift = true;
+                            if (stats) ++stats->shifted;
+                            max_passes = base_passes + 1;
+                        } else {
+                            if (stats) ++stats->householder;
+                            gpu_qr.release();
+                            return gcta_qr_thin_Q(m, k, Y, ldY);
+                        }
+                    } else if (used_shift && pass == 1) {
+                        if (stats) ++stats->householder;
+                        if (!gpu_qr.is_resident()) {
+                            // Y on host holds Y_1 (same column space as Y_0).
+                        }
+                        gpu_qr.release();
+                        return gcta_qr_thin_Q(m, k, Y, ldY);
+                    } else {
+                        break;
+                    }
                 }
-                if (p1_info == 0 &&
-                    gcta_cpu_detail::apply_lower_chol_inv_right(m, k, G.data(), G_f.data(), Y, ldY)) {
-                    return 0;
+                gcta_cpu_detail::copy_lower_d2f(k, G.data(), G_f.data());
+                if (!gpu_qr.apply_inv_chol_right(G_f.data(), static_cast<int>(k), Y, static_cast<int>(ldY))) {
+                    gpu_failed = true;
+                    break;
                 }
-                // If exact polish failed on extreme ill-conditioning, fall through cleanly below
-                // (or keep Pass-0 Q if it was simply near-singular roundoff).
-                if (p1_info == 0) return 0;
+            }
+            if (!gpu_failed && gpu_qr.finish(Y, static_cast<int>(ldY))) {
+                return 0;
+            }
+            const bool can_restart_cpu = gpu_qr.is_resident();
+            gpu_qr.release();
+            if (can_restart_cpu && stats) {
+                stats->passes = stats_passes_init;
+                stats->shifted = stats_shifted_init;
             }
         }
     }
@@ -883,18 +1005,10 @@ inline int gcta_cholesky_qr_thin_Q(gcta_blas_int m, gcta_blas_int k, float* Y, g
         if (stats) ++stats->passes;
         cblas_ssyrk(CblasColMajor, CblasLower, CblasTrans, k, m, 1.0f, Y, ldY, 0.0f, G_f.data(), k);
         gcta_cpu_detail::copy_lower_f2d(k, G_f.data(), G.data());
-        int info = 0;
-        {
-            ScopedBlasThreadCap cap(lapack_cap);
-            info = gcta_dpotrf(k, G.data(), k);
-        }
+        const int info = gcta_cpu_detail::dpotrf_for_cholqr(lapack_cap, k, G.data());
         if (info != 0) {
             if (pass == 0) {
-                int sh_info = -1;
-                {
-                    ScopedBlasThreadCap cap(lapack_cap);
-                    sh_info = gcta_cpu_detail::try_shifted_dpotrf(m, k, G_f.data(), G.data());
-                }
+                const int sh_info = gcta_cpu_detail::try_shifted_dpotrf(m, k, G_f.data(), G.data(), lapack_cap);
                 if (sh_info == 0) {
                     used_shift = true;
                     if (stats) ++stats->shifted;
@@ -1019,6 +1133,46 @@ inline int gcta_cholesky_qr_thin_QR(gcta_blas_int m, gcta_blas_int k, float* Y, 
   #define GCTA_HAS_AOCL_S8_GEMM 0
   #define GCTA_HAS_AOCL_BF16_GEMM 0
 #endif
+
+// Runtime CPUID gating: AOCL-DLP INT8 VNNI and BF16 kernels require Zen 4+
+// AVX-512 VNNI/BF16 extensions and silently no-op on Zen 2/3 nodes (e.g. EPYC 7742).
+inline bool gcta_cpu_has_aocl_s8_gemm() noexcept {
+#if !GCTA_HAS_AOCL_S8_GEMM
+    return false;
+#elif GCTA_CPU_x86 && (defined(__GNUC__) || defined(__clang__))
+  #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+    return true;
+  #else
+    static const bool ok =
+        __builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("avx512bw") &&
+        __builtin_cpu_supports("avx512vl") &&
+        __builtin_cpu_supports("avx512vnni");
+    return ok;
+  #endif
+#else
+    return false;
+#endif
+}
+
+inline bool gcta_cpu_has_aocl_bf16_gemm() noexcept {
+#if !GCTA_HAS_AOCL_BF16_GEMM
+    return false;
+#elif GCTA_CPU_x86 && (defined(__GNUC__) || defined(__clang__))
+  #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512BF16__)
+    return true;
+  #else
+    static const bool ok =
+        __builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("avx512bw") &&
+        __builtin_cpu_supports("avx512vl") &&
+        __builtin_cpu_supports("avx512bf16");
+    return ok;
+  #endif
+#else
+    return false;
+#endif
+}
 
 namespace gcta_cpu_detail {
 
@@ -1237,18 +1391,18 @@ inline void gcta_gemm_s8s8s32_colmajor_nt(
 {
     if (rows <= 0 || cols <= 0 || K <= 0) return;
 #if GCTA_HAS_AOCL_S8_GEMM
-    (void)scratch_A_f32;
-    (void)scratch_B_f32;
-    (void)scratch_C_f32;
-    aocl_gemm_u8s8s32os32('r', 't', 'n',
-                          cols, rows, K,
-                          1,
-                          reinterpret_cast<const uint8_t*>(B), ldb, 'n',
-                          A, lda, 'n',
-                          0,
-                          C, ldc,
-                          nullptr);
-#else
+    if (gcta_cpu_has_aocl_s8_gemm()) {
+        aocl_gemm_u8s8s32os32('r', 't', 'n',
+                              cols, rows, K,
+                              1,
+                              reinterpret_cast<const uint8_t*>(B), ldb, 'n',
+                              A, lda, 'n',
+                              0,
+                              C, ldc,
+                              nullptr);
+        return;
+    }
+#endif
     const size_t size_A = static_cast<size_t>(rows) * static_cast<size_t>(K);
     if (scratch_A_f32.size() < size_A) scratch_A_f32.resize(size_A);
     #pragma omp parallel for schedule(static)
@@ -1286,7 +1440,6 @@ inline void gcta_gemm_s8s8s32_colmajor_nt(
             dst[r] = static_cast<int32_t>(src[r]);
         }
     }
-#endif
 }
 
 // Compute C(rows x cols, column-major, leading dim ldc) =
@@ -1316,18 +1469,18 @@ inline void gcta_gemm_s8s8s32_colmajor_nn(
         }
     }
 #if GCTA_HAS_AOCL_S8_GEMM
-    (void)scratch_A_f32;
-    (void)scratch_B_f32;
-    (void)scratch_C_f32;
-    aocl_gemm_u8s8s32os32('r', 'n', 'n',
-                          cols, rows, K,
-                          1,
-                          reinterpret_cast<const uint8_t*>(B), ldb, 'n',
-                          A, lda, 'n',
-                          beta,
-                          C, ldc,
-                          nullptr);
-#else
+    if (gcta_cpu_has_aocl_s8_gemm()) {
+        aocl_gemm_u8s8s32os32('r', 'n', 'n',
+                              cols, rows, K,
+                              1,
+                              reinterpret_cast<const uint8_t*>(B), ldb, 'n',
+                              A, lda, 'n',
+                              beta,
+                              C, ldc,
+                              nullptr);
+        return;
+    }
+#endif
     const size_t size_A = static_cast<size_t>(rows) * static_cast<size_t>(K);
     if (scratch_A_f32.size() < size_A) scratch_A_f32.resize(size_A);
     #pragma omp parallel for schedule(static)
@@ -1375,7 +1528,6 @@ inline void gcta_gemm_s8s8s32_colmajor_nn(
             }
         }
     }
-#endif
 }
 
 // Query byte size required to pre-reorder A_col(rows x K, col-major signed int8_t)
@@ -1385,7 +1537,7 @@ inline void gcta_gemm_s8s8s32_colmajor_nn(
 // Returns 0 when !GCTA_HAS_AOCL_S8_GEMM.
 inline size_t gcta_u8s8s32_reorder_b_size(gcta_blas_int rows, gcta_blas_int K) {
 #if GCTA_HAS_AOCL_S8_GEMM
-    if (rows <= 0 || K <= 0) return 0;
+    if (rows <= 0 || K <= 0 || !gcta_cpu_has_aocl_s8_gemm()) return 0;
     return gcta_cpu_detail::call_aocl_get_reorder_buf_size(
         &aocl_get_reorder_buf_size_u8s8s32os32, 'r', 'n', 'b', K, rows);
 #else
@@ -1404,7 +1556,7 @@ inline void gcta_u8s8s32_reorder_b(
     int8_t* dst_reordered)
 {
 #if GCTA_HAS_AOCL_S8_GEMM
-    if (rows <= 0 || K <= 0 || A_col == nullptr || dst_reordered == nullptr) return;
+    if (rows <= 0 || K <= 0 || A_col == nullptr || dst_reordered == nullptr || !gcta_cpu_has_aocl_s8_gemm()) return;
     gcta_cpu_detail::call_aocl_reorder(
         &aocl_reorder_u8s8s32os32, 'r', 'n', 'b',
         A_col, dst_reordered, K, rows, lda);
@@ -1439,11 +1591,7 @@ inline void gcta_gemm_u8s8s32_colmajor_nn_reordered(
         }
     }
 #if GCTA_HAS_AOCL_S8_GEMM
-    if (A_reordered != nullptr) {
-        (void)A_fallback_col;
-        (void)scratch_A_f32;
-        (void)scratch_B_f32;
-        (void)scratch_C_f32;
+    if (A_reordered != nullptr && gcta_cpu_has_aocl_s8_gemm()) {
         aocl_gemm_u8s8s32os32('r', 'n', 'n',
                               cols, rows, K,
                               1,
@@ -1477,34 +1625,35 @@ inline void gcta_syrk_s8s8s32_lower_colmajor_nt(
 {
     if (cols <= 0 || K <= 0) return;
 #if GCTA_HAS_AOCL_S8_GEMM
-    (void)scratch_A_f32;
-    (void)scratch_C_f32;
-    constexpr gcta_blas_int kDiagBlock = 1024;
-    for (gcta_blas_int j = 0; j < cols; j += kDiagBlock) {
-        const gcta_blas_int jb = std::min(kDiagBlock, cols - j);
-        const int8_t* A_j = A + j;
-        aocl_gemm_u8s8s32os32('r', 't', 'n',
-                              jb, jb, K,
-                              1,
-                              reinterpret_cast<const uint8_t*>(A_j), lda, 'n',
-                              A_j, lda, 'n',
-                              0,
-                              C + j + static_cast<size_t>(j) * ldc, ldc,
-                              nullptr);
-        const gcta_blas_int rem = cols - (j + jb);
-        if (rem > 0) {
-            const int8_t* A_below = A + (j + jb);
+    if (gcta_cpu_has_aocl_s8_gemm()) {
+        constexpr gcta_blas_int kDiagBlock = 1024;
+        for (gcta_blas_int j = 0; j < cols; j += kDiagBlock) {
+            const gcta_blas_int jb = std::min(kDiagBlock, cols - j);
+            const int8_t* A_j = A + j;
             aocl_gemm_u8s8s32os32('r', 't', 'n',
-                                  jb, rem, K,
+                                  jb, jb, K,
                                   1,
                                   reinterpret_cast<const uint8_t*>(A_j), lda, 'n',
-                                  A_below, lda, 'n',
+                                  A_j, lda, 'n',
                                   0,
-                                  C + (j + jb) + static_cast<size_t>(j) * ldc, ldc,
+                                  C + j + static_cast<size_t>(j) * ldc, ldc,
                                   nullptr);
+            const gcta_blas_int rem = cols - (j + jb);
+            if (rem > 0) {
+                const int8_t* A_below = A + (j + jb);
+                aocl_gemm_u8s8s32os32('r', 't', 'n',
+                                      jb, rem, K,
+                                      1,
+                                      reinterpret_cast<const uint8_t*>(A_j), lda, 'n',
+                                      A_below, lda, 'n',
+                                      0,
+                                      C + (j + jb) + static_cast<size_t>(j) * ldc, ldc,
+                                      nullptr);
+            }
         }
+        return;
     }
-#else
+#endif
     const size_t size_A = static_cast<size_t>(cols) * static_cast<size_t>(K);
     if (scratch_A_f32.size() < size_A) scratch_A_f32.resize(size_A);
     #pragma omp parallel for schedule(static)
@@ -1532,7 +1681,6 @@ inline void gcta_syrk_s8s8s32_lower_colmajor_nt(
             dst[r] = static_cast<int32_t>(src[r]);
         }
     }
-#endif
 }
 
 // Compute C(rows x cols, column-major, leading dim ldc) =
@@ -1560,18 +1708,18 @@ inline void gcta_gemm_u8s8s32_kmajor_nt_beta(
         }
     }
 #if GCTA_HAS_AOCL_S8_GEMM
-    (void)scratch_A_f32;
-    (void)scratch_B_f32;
-    (void)scratch_C_f32;
-    aocl_gemm_u8s8s32os32('r', 'n', 't',
-                          cols, rows, K,
-                          1,
-                          reinterpret_cast<const uint8_t*>(B_kmajor), ldK, 'n',
-                          A_kmajor, ldK, 'n',
-                          beta,
-                          C, ldc,
-                          nullptr);
-#else
+    if (gcta_cpu_has_aocl_s8_gemm()) {
+        aocl_gemm_u8s8s32os32('r', 'n', 't',
+                              cols, rows, K,
+                              1,
+                              reinterpret_cast<const uint8_t*>(B_kmajor), ldK, 'n',
+                              A_kmajor, ldK, 'n',
+                              beta,
+                              C, ldc,
+                              nullptr);
+        return;
+    }
+#endif
     constexpr gcta_blas_int kMaxTile = 4096;
     for (gcta_blas_int c0 = 0; c0 < cols; c0 += kMaxTile) {
         const gcta_blas_int cb = std::min(kMaxTile, cols - c0);
@@ -1626,7 +1774,6 @@ inline void gcta_gemm_u8s8s32_kmajor_nt_beta(
             }
         }
     }
-#endif
 }
 
 inline void gcta_gemm_s8s8s32_kmajor_nt(
@@ -1649,7 +1796,7 @@ inline void gcta_gemm_s8s8s32_kmajor_nt(
 // Returns 0 when !GCTA_HAS_AOCL_S8_GEMM.
 inline size_t gcta_u8s8s32_reorder_bt_size(gcta_blas_int rows, gcta_blas_int K) {
 #if GCTA_HAS_AOCL_S8_GEMM
-    if (rows <= 0 || K <= 0) return 0;
+    if (rows <= 0 || K <= 0 || !gcta_cpu_has_aocl_s8_gemm()) return 0;
     return gcta_cpu_detail::call_aocl_get_reorder_buf_size(
         &aocl_get_reorder_buf_size_u8s8s32os32, 'r', 't', 'b', K, rows);
 #else
@@ -1668,7 +1815,7 @@ inline void gcta_u8s8s32_reorder_bt(
     int8_t* dst_reordered)
 {
 #if GCTA_HAS_AOCL_S8_GEMM
-    if (rows <= 0 || K <= 0 || A_kmajor == nullptr || dst_reordered == nullptr) return;
+    if (rows <= 0 || K <= 0 || A_kmajor == nullptr || dst_reordered == nullptr || !gcta_cpu_has_aocl_s8_gemm()) return;
     gcta_cpu_detail::call_aocl_reorder(
         &aocl_reorder_u8s8s32os32, 'r', 't', 'b',
         A_kmajor, dst_reordered, K, rows, ldK);
@@ -1705,11 +1852,7 @@ inline void gcta_gemm_u8s8s32_kmajor_nt_beta_reordered(
         }
     }
 #if GCTA_HAS_AOCL_S8_GEMM
-    if (A_reordered != nullptr) {
-        (void)A_fallback_kmajor;
-        (void)scratch_A_f32;
-        (void)scratch_B_f32;
-        (void)scratch_C_f32;
+    if (A_reordered != nullptr && gcta_cpu_has_aocl_s8_gemm()) {
         aocl_gemm_u8s8s32os32('r', 'n', 't',
                               cols, rows, K,
                               1,
@@ -1750,36 +1893,38 @@ inline void gcta_syrk_u8s8s32_lower_kmajor_nt_beta(
 {
     if (cols <= 0 || K <= 0) return;
 #if GCTA_HAS_AOCL_S8_GEMM
-    (void)scratch_A_f32;
-    (void)scratch_C_f32;
-    const gcta_blas_int kDiagBlock = std::max<gcta_blas_int>(64, diag_block);
-    for (gcta_blas_int j = 0; j < cols; j += kDiagBlock) {
-        const gcta_blas_int jb = std::min(kDiagBlock, cols - j);
-        const int8_t* A_j = A_kmajor + static_cast<size_t>(j) * ldK;
-        // Diagonal jb x jb sub-tile
-        aocl_gemm_u8s8s32os32('r', 'n', 't',
-                              jb, jb, K,
-                              1,
-                              reinterpret_cast<const uint8_t*>(A_j), ldK, 'n',
-                              A_j, ldK, 'n',
-                              beta,
-                              C + j + static_cast<size_t>(j) * ldc, ldc,
-                              nullptr);
-        // Below-diagonal (cols - (j + jb)) x jb rectangular panel (strictly lower triangle)
-        const gcta_blas_int rem = cols - (j + jb);
-        if (rem > 0) {
-            const int8_t* A_below = A_kmajor + static_cast<size_t>(j + jb) * ldK;
+    if (gcta_cpu_has_aocl_s8_gemm()) {
+        const gcta_blas_int kDiagBlock = std::max<gcta_blas_int>(64, diag_block);
+        for (gcta_blas_int j = 0; j < cols; j += kDiagBlock) {
+            const gcta_blas_int jb = std::min(kDiagBlock, cols - j);
+            const int8_t* A_j = A_kmajor + static_cast<size_t>(j) * ldK;
+            // Diagonal jb x jb sub-tile
             aocl_gemm_u8s8s32os32('r', 'n', 't',
-                                  jb, rem, K,
+                                  jb, jb, K,
                                   1,
                                   reinterpret_cast<const uint8_t*>(A_j), ldK, 'n',
-                                  A_below, ldK, 'n',
+                                  A_j, ldK, 'n',
                                   beta,
-                                  C + (j + jb) + static_cast<size_t>(j) * ldc, ldc,
+                                  C + j + static_cast<size_t>(j) * ldc, ldc,
                                   nullptr);
+            // Below-diagonal (cols - (j + jb)) x jb rectangular panel (strictly lower triangle)
+            const gcta_blas_int rem = cols - (j + jb);
+            if (rem > 0) {
+                const int8_t* A_below = A_kmajor + static_cast<size_t>(j + jb) * ldK;
+                aocl_gemm_u8s8s32os32('r', 'n', 't',
+                                      jb, rem, K,
+                                      1,
+                                      reinterpret_cast<const uint8_t*>(A_j), ldK, 'n',
+                                      A_below, ldK, 'n',
+                                      beta,
+                                      C + (j + jb) + static_cast<size_t>(j) * ldc, ldc,
+                                      nullptr);
+            }
         }
+        return;
     }
-#else
+#endif
+    (void)diag_block;
     constexpr gcta_blas_int kMaxTile = 4096;
     std::vector<float> scratch_B_f32;
     for (gcta_blas_int j0 = 0; j0 < cols; j0 += kMaxTile) {
@@ -1864,10 +2009,6 @@ inline void gcta_syrk_u8s8s32_lower_kmajor_nt_beta(
             }
         }
     }
-#endif
-#if !GCTA_HAS_AOCL_S8_GEMM
-    (void)diag_block;
-#endif
 }
 
 // Compute C(rows x cols, row-major, leading dim ldc >= cols) =
@@ -1894,18 +2035,18 @@ inline void gcta_gemm_u8s8s32_kmajor_nt_rowmajor_beta(
         }
     }
 #if GCTA_HAS_AOCL_S8_GEMM
-    (void)scratch_A_f32;
-    (void)scratch_B_f32;
-    (void)scratch_C_f32;
-    aocl_gemm_u8s8s32os32('r', 'n', 't',
-                          rows, cols, K,
-                          1,
-                          reinterpret_cast<const uint8_t*>(A_kmajor), ldK, 'n',
-                          B_kmajor, ldK, 'n',
-                          beta,
-                          C, ldc,
-                          nullptr);
-#else
+    if (gcta_cpu_has_aocl_s8_gemm()) {
+        aocl_gemm_u8s8s32os32('r', 'n', 't',
+                              rows, cols, K,
+                              1,
+                              reinterpret_cast<const uint8_t*>(A_kmajor), ldK, 'n',
+                              B_kmajor, ldK, 'n',
+                              beta,
+                              C, ldc,
+                              nullptr);
+        return;
+    }
+#endif
     constexpr gcta_blas_int kMaxTile = 4096;
     for (gcta_blas_int r0 = 0; r0 < rows; r0 += kMaxTile) {
         const gcta_blas_int rb = std::min(kMaxTile, rows - r0);
@@ -1960,7 +2101,6 @@ inline void gcta_gemm_u8s8s32_kmajor_nt_rowmajor_beta(
             }
         }
     }
-#endif
 }
 
 // Compute the lower triangle of C(dim x dim, row-major, leading dim ldc >= dim) =
@@ -1978,35 +2118,35 @@ inline void gcta_syrk_u8s8s32_lower_kmajor_nt_rowmajor_beta(
 {
     if (dim <= 0 || K <= 0) return;
 #if GCTA_HAS_AOCL_S8_GEMM
-    (void)scratch_A_f32;
-    (void)scratch_B_f32;
-    (void)scratch_C_f32;
-    const gcta_blas_int kDiagBlock = std::max<gcta_blas_int>(64, diag_block);
-    for (gcta_blas_int j = 0; j < dim; j += kDiagBlock) {
-        const gcta_blas_int jb = std::min(kDiagBlock, dim - j);
-        const int8_t* A_j = A_kmajor + static_cast<size_t>(j) * ldK;
-        aocl_gemm_u8s8s32os32('r', 'n', 't',
-                              jb, jb, K,
-                              1,
-                              reinterpret_cast<const uint8_t*>(A_j), ldK, 'n',
-                              A_j, ldK, 'n',
-                              beta,
-                              C + static_cast<size_t>(j) * ldc + j, ldc,
-                              nullptr);
-        const gcta_blas_int rem = dim - (j + jb);
-        if (rem > 0) {
-            const int8_t* A_below = A_kmajor + static_cast<size_t>(j + jb) * ldK;
+    if (gcta_cpu_has_aocl_s8_gemm()) {
+        const gcta_blas_int kDiagBlock = std::max<gcta_blas_int>(64, diag_block);
+        for (gcta_blas_int j = 0; j < dim; j += kDiagBlock) {
+            const gcta_blas_int jb = std::min(kDiagBlock, dim - j);
+            const int8_t* A_j = A_kmajor + static_cast<size_t>(j) * ldK;
             aocl_gemm_u8s8s32os32('r', 'n', 't',
-                                  rem, jb, K,
+                                  jb, jb, K,
                                   1,
-                                  reinterpret_cast<const uint8_t*>(A_below), ldK, 'n',
+                                  reinterpret_cast<const uint8_t*>(A_j), ldK, 'n',
                                   A_j, ldK, 'n',
                                   beta,
-                                  C + static_cast<size_t>(j + jb) * ldc + j, ldc,
+                                  C + static_cast<size_t>(j) * ldc + j, ldc,
                                   nullptr);
+            const gcta_blas_int rem = dim - (j + jb);
+            if (rem > 0) {
+                const int8_t* A_below = A_kmajor + static_cast<size_t>(j + jb) * ldK;
+                aocl_gemm_u8s8s32os32('r', 'n', 't',
+                                      rem, jb, K,
+                                      1,
+                                      reinterpret_cast<const uint8_t*>(A_below), ldK, 'n',
+                                      A_j, ldK, 'n',
+                                      beta,
+                                      C + static_cast<size_t>(j + jb) * ldc + j, ldc,
+                                      nullptr);
+            }
         }
+        return;
     }
-#else
+#endif
     (void)diag_block;
     constexpr gcta_blas_int kMaxTile = 4096;
     for (gcta_blas_int j0 = 0; j0 < dim; j0 += kMaxTile) {
@@ -2059,7 +2199,6 @@ inline void gcta_syrk_u8s8s32_lower_kmajor_nt_rowmajor_beta(
                 scratch_A_f32, scratch_B_f32, scratch_C_f32);
         }
     }
-#endif
 }
 
 inline void gcta_syrk_s8s8s32_lower_kmajor_nt(
@@ -2224,24 +2363,27 @@ inline void gcta_gemm_bf16bf16f32_colmajor(
     const bool tB = (transB == 'T' || transB == 't');
 
 #if GCTA_HAS_AOCL_BF16_GEMM
-    using Traits = gcta_cpu_detail::AoclGemm17Traits<decltype(&aocl_gemm_bf16bf16f32of32)>;
-    using a_ptr_t = typename Traits::a_ptr_t;
-    using b_ptr_t = typename Traits::b_ptr_t;
-    static_assert(sizeof(std::remove_cv_t<std::remove_pointer_t<a_ptr_t>>) == sizeof(uint16_t),
-                  "aocl_gemm_bf16bf16f32of32 A element size must be 2 bytes");
-    static_assert(sizeof(std::remove_cv_t<std::remove_pointer_t<b_ptr_t>>) == sizeof(uint16_t),
-                  "aocl_gemm_bf16bf16f32of32 B element size must be 2 bytes");
-    aocl_gemm_bf16bf16f32of32('r',
-                              tB ? 't' : 'n',
-                              tA ? 't' : 'n',
-                              n, m, k,
-                              alpha,
-                              reinterpret_cast<a_ptr_t>(B_bf16), ldb, 'n',
-                              reinterpret_cast<b_ptr_t>(A_bf16), lda, 'n',
-                              beta,
-                              C_f32, ldc,
-                              nullptr);
-#else
+    if (gcta_cpu_has_aocl_bf16_gemm()) {
+        using Traits = gcta_cpu_detail::AoclGemm17Traits<decltype(&aocl_gemm_bf16bf16f32of32)>;
+        using a_ptr_t = typename Traits::a_ptr_t;
+        using b_ptr_t = typename Traits::b_ptr_t;
+        static_assert(sizeof(std::remove_cv_t<std::remove_pointer_t<a_ptr_t>>) == sizeof(uint16_t),
+                      "aocl_gemm_bf16bf16f32of32 A element size must be 2 bytes");
+        static_assert(sizeof(std::remove_cv_t<std::remove_pointer_t<b_ptr_t>>) == sizeof(uint16_t),
+                      "aocl_gemm_bf16bf16f32of32 B element size must be 2 bytes");
+        aocl_gemm_bf16bf16f32of32('r',
+                                  tB ? 't' : 'n',
+                                  tA ? 't' : 'n',
+                                  n, m, k,
+                                  alpha,
+                                  reinterpret_cast<a_ptr_t>(B_bf16), ldb, 'n',
+                                  reinterpret_cast<b_ptr_t>(A_bf16), lda, 'n',
+                                  beta,
+                                  C_f32, ldc,
+                                  nullptr);
+        return;
+    }
+#endif
     constexpr gcta_blas_int kBlock = 2048;
     constexpr gcta_blas_int mBlock = 4096;
     constexpr gcta_blas_int nBlock = 4096;
@@ -2316,7 +2458,6 @@ inline void gcta_gemm_bf16bf16f32_colmajor(
             }
         }
     }
-#endif
 }
 
 inline void gcta_gemm_bf16bf16f32_colmajor(

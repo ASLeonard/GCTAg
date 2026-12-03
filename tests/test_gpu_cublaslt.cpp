@@ -2,6 +2,7 @@
 #include "cpu.h"
 #include "gpu_cublaslt.hpp"
 #include "mlma_woodbury.hpp"
+#include "symmetric_eigendecomp.hpp"
 
 #ifdef GCTA_USE_CUDA
   #include <cuda_runtime_api.h>
@@ -897,6 +898,314 @@ void test_gpu_symm_tile_executor() {
     std::cout << "[PASS] GPU SymmTileExecutor Fp16/Fp32, multi-panel, & chunked trace checks\n";
 }
 
+void test_stage3_dense_and_streaming() {
+    std::mt19937 rng(777);
+    std::normal_distribution<float> ndist(0.0f, 1.0f);
+
+    // 1. Cholesky-QR (1-pass, 2-pass, Sketched, shifted recovery) via GPU when active or CPU fallback.
+    {
+        const int m = 1024, k = 280;
+        Eigen::MatrixXf Y0(m, k);
+        for (int j = 0; j < k; ++j) {
+            for (int i = 0; i < m; ++i) {
+                Y0(i, j) = ndist(rng);
+            }
+        }
+        // Make last column nearly collinear with column 0 to test conditioning + exact passes.
+        Y0.col(k - 1) = Y0.col(0) + 1e-4f * Y0.col(k - 1);
+
+        Eigen::MatrixXd G_ws;
+        Eigen::MatrixXf Gf_ws;
+        for (int min_p : {1, 2}) {
+            Eigen::MatrixXf Q = Y0;
+            CholeskyQrStats stats{};
+            const int rc = gcta_cholesky_qr_thin_Q(m, k, Q.data(), m, &G_ws, &Gf_ws, min_p, &stats);
+            CHECK_EQ(rc, 0);
+            const Eigen::MatrixXd QtQ = Q.cast<double>().transpose() * Q.cast<double>();
+            const double ortho_err = (QtQ - Eigen::MatrixXd::Identity(k, k)).norm();
+            CHECK_TRUE(ortho_err < (min_p == 1 ? 5e-3 : 5e-4));
+        }
+
+        // Sketched mode
+        {
+            Eigen::MatrixXf Q = Y0;
+            CholeskyQrStats stats{};
+            const int rc = gcta_cholesky_qr_thin_Q(
+                m, k, Q.data(), m, &G_ws, &Gf_ws, 2, &stats, CholeskyQrMode::Sketched);
+            CHECK_EQ(rc, 0);
+            const Eigen::MatrixXd QtQ = Q.cast<double>().transpose() * Q.cast<double>();
+            CHECK_TRUE((QtQ - Eigen::MatrixXd::Identity(k, k)).norm() < 5e-4);
+        }
+
+        // Ill-conditioned matrix triggering shifted Cholesky recovery.
+        {
+            Eigen::MatrixXf Y_bad = Y0;
+            Y_bad.col(1) = Y_bad.col(0) + 1e-7f * Y_bad.col(1);
+            CholeskyQrStats stats{};
+            const int rc = gcta_cholesky_qr_thin_Q(m, k, Y_bad.data(), m, &G_ws, &Gf_ws, 2, &stats);
+            CHECK_EQ(rc, 0);
+            CHECK_TRUE(stats.shifted >= 1 || stats.householder >= 1);
+            const Eigen::MatrixXd QtQ = Y_bad.cast<double>().transpose() * Y_bad.cast<double>();
+            CHECK_TRUE((QtQ - Eigen::MatrixXd::Identity(k, k)).norm() < 5e-4);
+        }
+    }
+
+    // 2. form_upper_gram_float / form_upper_gram_double + eigh_upper_asc_f/d + rotate_basis_inplace.
+    {
+        const int n = 1024, k_ext = 280, k_target = 260;
+        Eigen::MatrixXf A(n, k_ext), C(n, k_ext);
+        for (int j = 0; j < k_ext; ++j) {
+            for (int i = 0; i < n; ++i) {
+                A(i, j) = ndist(rng);
+                C(i, j) = ndist(rng);
+            }
+        }
+        const Eigen::MatrixXd B_ref = A.cast<double>().transpose() * C.cast<double>();
+        const double b_ref_norm = std::max(1e-30, B_ref.triangularView<Eigen::Upper>().toDenseMatrix().norm());
+
+        Eigen::MatrixXf B_f;
+        gcta_eigh::detail::form_upper_gram_float(A, C, B_f);
+        const Eigen::MatrixXd B_f_upper = B_f.cast<double>().triangularView<Eigen::Upper>();
+        const Eigen::MatrixXd B_ref_upper = B_ref.triangularView<Eigen::Upper>();
+        CHECK_TRUE((B_f_upper - B_ref_upper).norm() / b_ref_norm < 1e-5);
+
+        Eigen::MatrixXd B_d;
+        gcta_eigh::detail::form_upper_gram_double<float>(A, C, B_d);
+        const Eigen::MatrixXd B_d_upper = B_d.triangularView<Eigen::Upper>();
+        CHECK_TRUE((B_d_upper - B_ref_upper).norm() / b_ref_norm < 1e-5);
+
+        // Build symmetric SPD test matrix from Q_k * diag(w_true) * Q_k^T (FP64 orthonormal Q_k).
+        Eigen::MatrixXd M_k(k_ext, k_ext);
+        for (int j = 0; j < k_ext; ++j)
+            for (int i = 0; i < k_ext; ++i)
+                M_k(i, j) = static_cast<double>(ndist(rng));
+        const Eigen::MatrixXd U = Eigen::HouseholderQR<Eigen::MatrixXd>(M_k).householderQ();
+        Eigen::VectorXd w_true(k_ext);
+        for (int i = 0; i < k_ext; ++i) {
+            w_true[i] = 0.5 + 3.0 * static_cast<double>(i) / static_cast<double>(k_ext);
+        }
+        const Eigen::MatrixXd S_ref = U * w_true.asDiagonal() * U.transpose();
+
+        Eigen::MatrixXf S_f = S_ref.cast<float>();
+        Eigen::MatrixXf Z_f;
+        Eigen::VectorXd w_got_f;
+        gcta_eigh::detail::eigh_upper_asc_f(S_f, w_got_f, Z_f);
+        CHECK_TRUE((w_got_f - w_true).norm() / w_true.norm() < 5e-5);
+        const double eig_res_f =
+            (S_ref * Z_f.cast<double>() - Z_f.cast<double>() * w_got_f.asDiagonal()).norm() / S_ref.norm();
+        CHECK_TRUE(eig_res_f < 1e-4);
+
+        Eigen::MatrixXd S_d = S_ref;
+        Eigen::MatrixXd Z_d;
+        Eigen::VectorXd w_got_d;
+        gcta_eigh::detail::eigh_upper_asc_d(S_d, w_got_d, Z_d);
+        CHECK_TRUE((w_got_d - w_true).norm() / w_true.norm() < 1e-11);
+        const double eig_res_d = (S_ref * Z_d - Z_d * w_got_d.asDiagonal()).norm() / S_ref.norm();
+        CHECK_TRUE(eig_res_d < 1e-11);
+
+        // rotate_basis_inplace with reverse_Z_cols = true
+        Eigen::MatrixXf Q_rot = A;
+        Eigen::MatrixXf Z_rev_ref(k_ext, k_target);
+        for (int j = 0; j < k_target; ++j) {
+            Z_rev_ref.col(j) = Z_f.col(k_ext - 1 - j);
+        }
+        const Eigen::MatrixXd Q_rot_ref = A.cast<double>() * Z_rev_ref.cast<double>();
+        Eigen::MatrixXf Z_f_copy = Z_f;
+        gcta_eigh::detail::rotate_basis_inplace<float>(
+            Q_rot, Z_f_copy, k_target, /*reverse_Z_cols=*/true, /*keep_trailing_cols=*/false);
+        CHECK_EQ(Q_rot.cols(), k_target);
+        CHECK_TRUE((Q_rot.cast<double>() - Q_rot_ref).norm() / Q_rot_ref.norm() < 1e-5);
+    }
+
+    // 3. chunked_symmetric_matvec_f32 sweep lifecycle check.
+    {
+        const int n = 240, cols = 200;
+        Eigen::MatrixXf K(n, n), X(n, cols);
+        for (int j = 0; j < n; ++j) {
+            for (int i = 0; i <= j; ++i) {
+                const float v = (i == j) ? 1.5f : 0.05f * ndist(rng);
+                K(i, j) = K(j, i) = v;
+            }
+        }
+        for (int c = 0; c < cols; ++c)
+            for (int i = 0; i < n; ++i)
+                X(i, c) = ndist(rng);
+
+        struct MockSweep : gcta_chunked::TileSweep {
+            int acq = 0, rel = 0;
+            void acquire(int) override { ++acq; }
+            void release(int) override { ++rel; }
+        };
+        int sweep_creations = 0, last_acq = 0, last_rel = 0;
+        Eigen::MatrixXf tile_buf;
+        gcta_chunked::TileReaderF32 reader;
+        reader.read_T_fn = [&](int rs, int re, int cs, int ce) -> Eigen::Ref<const Eigen::MatrixXf> {
+            tile_buf = K.block(rs, cs, re - rs, ce - cs).transpose();
+            return tile_buf;
+        };
+        reader.begin_sweep_fn = [&](const std::vector<int>&) -> std::unique_ptr<gcta_chunked::TileSweep> {
+            ++sweep_creations;
+            return std::make_unique<MockSweep>();
+        };
+        (void)last_acq;
+        (void)last_rel;
+        const Eigen::MatrixXf Y = gcta_chunked::chunked_symmetric_matvec_f32(
+            reader, n, /*block_size=*/80, X, nullptr, nullptr, /*use_bf16=*/false);
+        const Eigen::MatrixXd Y_ref = K.cast<double>() * X.cast<double>();
+        CHECK_TRUE(sweep_creations >= 1);
+        CHECK_TRUE((Y.cast<double>() - Y_ref).norm() / Y_ref.norm() < 1e-5);
+    }
+    std::cout << "[PASS] Stage 3 dense linear algebra & sweep lifecycle checks\n";
+}
+
+void test_gpu_stage3_tiling_and_panels() {
+    if (!gcta_gpu::is_active()) {
+        std::cout << "[SKIP] test_gpu_stage3_tiling_and_panels (GPU inactive)\n";
+        return;
+    }
+    std::mt19937 rng(999);
+    std::normal_distribution<float> ndist(0.0f, 1.0f);
+
+    // Direct dpotrf_lower_f64_host check (works on any active GPU, independent of fast_fp64 gating).
+    {
+        const int k = 320;
+        Eigen::MatrixXd M(k, k);
+        for (int j = 0; j < k; ++j)
+            for (int i = 0; i < k; ++i)
+                M(i, j) = static_cast<double>(ndist(rng));
+        Eigen::MatrixXd G_gpu = M.transpose() * M + Eigen::MatrixXd::Identity(k, k);
+        Eigen::MatrixXd G_cpu = G_gpu;
+        int gpu_info = -1;
+        CHECK_TRUE(gcta_gpu::dpotrf_lower_f64_host(k, G_gpu.data(), k, &gpu_info));
+        CHECK_EQ(gpu_info, 0);
+        CHECK_EQ(gcta_dpotrf(k, G_cpu.data(), k), 0);
+        const Eigen::MatrixXd L_gpu = G_gpu.triangularView<Eigen::Lower>();
+        const Eigen::MatrixXd L_cpu = G_cpu.triangularView<Eigen::Lower>();
+        CHECK_TRUE((L_gpu - L_cpu).norm() / L_cpu.norm() < 1e-12);
+
+        // Non-SPD matrix -> info > 0
+        Eigen::MatrixXd G_bad = -Eigen::MatrixXd::Identity(k, k);
+        int bad_info = 0;
+        CHECK_TRUE(gcta_gpu::dpotrf_lower_f64_host(k, G_bad.data(), k, &bad_info));
+        CHECK_TRUE(bad_info > 0);
+    }
+
+    // Force row-tiled CholeskyQrGpuSession, gram_upper_f32_host, and rotate_basis_f32_host via vram_limit_gb.
+    {
+        const int n = 4096, k = 280, k_target = 260;
+        Eigen::MatrixXf Y0(n, k), C(n, k);
+        for (int j = 0; j < k; ++j) {
+            for (int i = 0; i < n; ++i) {
+                Y0(i, j) = ndist(rng);
+                C(i, j) = ndist(rng);
+            }
+        }
+        Eigen::MatrixXf Z(k, k_target);
+        for (int j = 0; j < k_target; ++j)
+            for (int i = 0; i < k; ++i)
+                Z(i, j) = ndist(rng);
+
+        // 0.003 GiB (~3 MiB): 4096 * 280 * 4 B = 4.37 MiB > avail, forcing row-tiled chunks of ~1536 rows.
+        gcta_gpu::GpuInitOptions cap_opts;
+        cap_opts.mode = gcta_gpu::GpuMode::Auto;
+        cap_opts.vram_limit_gb = 0.003;
+        gcta_gpu::init(cap_opts);
+        CHECK_TRUE(gcta_gpu::is_active());
+
+        // Row-tiled CholeskyQrGpuSession
+        {
+            Eigen::MatrixXf Q = Y0;
+            gcta_gpu::CholeskyQrGpuSession sess;
+            CHECK_TRUE(sess.begin(n, k, Q.data(), n));
+            CHECK_TRUE(!sess.is_resident());
+            Eigen::MatrixXf G_f(k, k);
+            Eigen::MatrixXd G_d(k, k);
+            for (int pass = 0; pass < 2; ++pass) {
+                CHECK_TRUE(sess.compute_gram_lower(Q.data(), n, G_f.data(), k));
+                gcta_cpu_detail::copy_lower_f2d(k, G_f.data(), G_d.data());
+                CHECK_EQ(gcta_dpotrf(k, G_d.data(), k), 0);
+                gcta_cpu_detail::copy_lower_d2f(k, G_d.data(), G_f.data());
+                CHECK_TRUE(sess.apply_inv_chol_right(G_f.data(), k, Q.data(), n));
+            }
+            CHECK_TRUE(sess.finish(Q.data(), n));
+            const Eigen::MatrixXd QtQ = Q.cast<double>().transpose() * Q.cast<double>();
+            CHECK_TRUE((QtQ - Eigen::MatrixXd::Identity(k, k)).norm() < 5e-4);
+        }
+
+        // Row-tiled gram_upper_f32_host
+        {
+            Eigen::MatrixXf B_got(k, k);
+            CHECK_TRUE(gcta_gpu::gram_upper_f32_host(n, k, Y0.data(), n, C.data(), n, B_got.data(), k));
+            const Eigen::MatrixXd B_ref = Y0.cast<double>().transpose() * C.cast<double>();
+            CHECK_TRUE((B_got.cast<double>() - B_ref).norm() / B_ref.norm() < 1e-5);
+        }
+
+        // Row-tiled rotate_basis_f32_host
+        {
+            Eigen::MatrixXf Q_rot = Y0;
+            const Eigen::MatrixXd Q_ref = Y0.cast<double>() * Z.cast<double>();
+            int done_rows = 0;
+            CHECK_TRUE(gcta_gpu::rotate_basis_f32_host(n, k, k_target, Q_rot.data(), n, Z.data(), k, &done_rows));
+            CHECK_EQ(done_rows, n);
+            CHECK_TRUE((Q_rot.leftCols(k_target).cast<double>() - Q_ref).norm() / Q_ref.norm() < 1e-5);
+        }
+    }
+
+    // Guarded multi-panel streaming: 3 panels (<= kMaxDiskStreamGpuPanels=4) uses GPU; >4 falls back to 1-sweep CPU.
+    {
+        const int n = 2048, cols = 400, blk = 512;
+        Eigen::MatrixXf K(n, n), X(n, cols);
+        for (int j = 0; j < n; ++j)
+            for (int i = 0; i <= j; ++i)
+                K(i, j) = K(j, i) = (i == j) ? 1.5f : 0.01f * ndist(rng);
+        for (int c = 0; c < cols; ++c)
+            for (int i = 0; i < n; ++i)
+                X(i, c) = ndist(rng);
+        const Eigen::MatrixXd Y_ref = K.cast<double>() * X.cast<double>();
+
+        struct CountingSweep : gcta_chunked::TileSweep {
+            int& max_band;
+            explicit CountingSweep(int& m) : max_band(m) {}
+            void acquire(int b) override { max_band = std::max(max_band, b); }
+            void release(int) override {}
+        };
+
+        auto run_panel_cap_case = [&](double vram_gb, int expected_sweeps) {
+            gcta_gpu::GpuInitOptions cap_opts;
+            cap_opts.mode = gcta_gpu::GpuMode::Auto;
+            cap_opts.vram_limit_gb = vram_gb;
+            gcta_gpu::init(cap_opts);
+            int sweeps = 0, last_bands_size = 0, max_band = -1;
+            Eigen::MatrixXf tile_buf;
+            gcta_chunked::TileReaderF32 reader;
+            reader.read_T_fn = [&](int rs, int re, int cs, int ce) -> Eigen::Ref<const Eigen::MatrixXf> {
+                tile_buf = K.block(rs, cs, re - rs, ce - cs).transpose();
+                return tile_buf;
+            };
+            reader.begin_sweep_fn = [&](const std::vector<int>& b) -> std::unique_ptr<gcta_chunked::TileSweep> {
+                ++sweeps;
+                last_bands_size = static_cast<int>(b.size()) - 1;
+                return std::make_unique<CountingSweep>(max_band);
+            };
+            const Eigen::MatrixXf Y = gcta_chunked::chunked_symmetric_matvec_f32(
+                reader, n, blk, X, nullptr, nullptr, /*use_bf16=*/false);
+            CHECK_EQ(sweeps, expected_sweeps);
+            CHECK_EQ(max_band, last_bands_size - 1);
+            CHECK_TRUE((Y.cast<double>() - Y_ref).norm() / Y_ref.norm() < 1e-5);
+        };
+
+        // ~5.2 MiB usable -> 2 MiB tile bufs + 3 MiB for 192 cols -> ceil(400/192)=3 panels (<=4 -> GPU runs 3 sweeps)
+        run_panel_cap_case(0.0052, 3);
+        // ~3.1 MiB usable -> 2 MiB tile bufs + 1 MiB for 64 cols -> ceil(400/64)=7 panels (>4 -> CPU runs 1 sweep)
+        run_panel_cap_case(0.0031, 1);
+    }
+
+    gcta_gpu::GpuInitOptions restore_opts;
+    restore_opts.mode = gcta_gpu::GpuMode::Auto;
+    gcta_gpu::init(restore_opts);
+    std::cout << "[PASS] GPU Stage 3 row-tiling & guarded multi-panel checks\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -910,6 +1219,7 @@ int main(int argc, char** argv) {
 
     test_fp16_conversion();
     test_gpu_lifecycle();
+    test_stage3_dense_and_streaming();
 
     gcta_gpu::GpuInitOptions opts;
     opts.mode = gcta_gpu::GpuMode::Auto;
@@ -920,6 +1230,7 @@ int main(int argc, char** argv) {
         test_gpu_grm_int8_session();
         test_gpu_woodbury_cache();
         test_gpu_symm_tile_executor();
+        test_gpu_stage3_tiling_and_panels();
     } else {
         std::cout << "[SKIP] GPU kernel tests skipped (no active CUDA device in this build/host)\n";
         if (require_gpu) {

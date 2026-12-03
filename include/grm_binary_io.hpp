@@ -3074,7 +3074,8 @@ inline void unpack_diag_tile_symmetric(
     }
 }
 
-template <typename BeginSweepFn, typename AcquireBandFn, typename ReleaseBandFn>
+template <typename BeginBandsFn, typename BeginPanelSweepFn, typename EndPanelSweepFn,
+          typename AcquireBandFn, typename ReleaseBandFn>
 inline void run_fp16_grm_symm_large_k(
     int n,
     const float* diag_ptr,
@@ -3085,11 +3086,13 @@ inline void run_fp16_grm_symm_large_k(
     bool use_bf16,
     int band_rows,
     int col_chunk,
-    bool require_single_panel,
+    int max_gpu_panels,
     AlignedRawBuffer<uint16_t, 64>& scratch16,
     AlignedRawBuffer<float, 64>& scratch32,
     gcta_chunked::MatvecStats* stats,
-    BeginSweepFn&& begin_bands_fn,
+    BeginBandsFn&& begin_bands_fn,
+    BeginPanelSweepFn&& begin_panel_sweep_fn,
+    EndPanelSweepFn&& end_panel_sweep_fn,
     AcquireBandFn&& acquire_band_fn,
     ReleaseBandFn&& release_band_fn,
     bool x_16_is_fp16 = false)
@@ -3143,7 +3146,7 @@ inline void run_fp16_grm_symm_large_k(
 
         gcta_chunked::SymmTileBackend exec;
         const int panel_cols = exec.init(
-            use_bf16, n, cols, need_elems, allow_gpu, require_single_panel, &scratch16, &scratch32);
+            use_bf16, n, cols, need_elems, allow_gpu, max_gpu_panels, &scratch16, &scratch32);
         if (allow_gpu && !exec.is_gpu()) continue;
         if (panel_cols <= 0) continue;
 
@@ -3154,6 +3157,7 @@ inline void run_fp16_grm_symm_large_k(
         for (int c0 = 0; c0 < cols && ok; c0 += panel_cols) {
             const int cur_cols = std::min(panel_cols, cols - c0);
             if (!exec.begin_panel(c0, cur_cols, X_ptr, ldX, X_bf16_pre, Y_ptr, ldY, x_16_is_fp16)) { ok = false; break; }
+            begin_panel_sweep_fn(actual_bands);
             int slot = 0;
             for (int b = 0; b < num_bands && ok; ++b) {
                 const int rs = actual_bands[static_cast<size_t>(b)];
@@ -3217,6 +3221,7 @@ inline void run_fp16_grm_symm_large_k(
                 slot ^= 1;
                 release_band_fn(b);
             }
+            end_panel_sweep_fn();
             if (ok && !exec.finish_panel(c0, cur_cols, Y_ptr, ldY)) ok = false;
         }
         if (ok) return;
@@ -3252,7 +3257,7 @@ inline void PackedGrmFp16::symm_large_k(
 
     detail::run_fp16_grm_symm_large_k(
         n_, diag_f32_.data(), X_ptr, ldX, X_bf16_pre, cols, Y_ptr, ldY,
-        use_bf16, band_rows, col_chunk, /*require_single_panel=*/false,
+        use_bf16, band_rows, col_chunk, /*max_gpu_panels=*/0,
         strip_scratch_bf16_, strip_scratch_f32_, stats,
         [&](int H) {
             std::vector<int> bands;
@@ -3260,6 +3265,8 @@ inline void PackedGrmFp16::symm_large_k(
             bands.push_back(n_);
             return std::make_pair(std::move(bands), unpack_nt);
         },
+        [](const std::vector<int>&) {},
+        []() {},
         [&](int, int, int) { return std::make_pair(packed_.get(), size_t{0}); },
         [](int) {},
         x_16_is_fp16);
@@ -3553,17 +3560,18 @@ inline void ChunkedGrmReader::symm_large_k_stream(
     std::unique_ptr<gcta_chunked::TileSweep> sweep;
     detail::run_fp16_grm_symm_large_k(
         n, diag_f32_.data(), X_ptr, ldX, X_bf16_pre, cols, Y_ptr, ldY,
-        use_bf16, band_rows, col_chunk, /*require_single_panel=*/true,
+        use_bf16, band_rows, col_chunk, /*max_gpu_panels=*/gcta_chunked::kMaxDiskStreamGpuPanels,
         strip_scratch_bf16_, strip_scratch_f32_, stats,
         [&](int H) {
             std::vector<int> bands = compute_row_bands(H);
-            sweep = begin_sweep(bands);
             const int bg_readers = (direct_fd_ >= 0) ? read_cfg_.read_threads : 1;
-            const int unpack_nt = sweep
+            const int unpack_nt = (bands.size() > 2)
                 ? std::max(1, omp_get_max_threads() - bg_readers)
                 : std::max(1, omp_get_max_threads());
             return std::make_pair(std::move(bands), unpack_nt);
         },
+        [&](const std::vector<int>& bands) { sweep = begin_sweep(bands); },
+        [&]() { sweep.reset(); },
         [&](int b, int rs, int re) {
             if (sweep) {
                 sweep->acquire(b);

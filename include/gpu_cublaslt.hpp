@@ -26,6 +26,7 @@ struct GpuDeviceInfo {
     bool active = false;
     bool int8_imma = false;
     bool fp16_hmma = false;
+    bool fast_fp64 = false;
     int device_id = -1;
     int sm_major = 0;
     int sm_minor = 0;
@@ -41,6 +42,7 @@ namespace detail {
 inline bool g_gpu_active = false;
 inline bool g_gpu_int8_imma = false;
 inline bool g_gpu_fp16_hmma = false;
+inline bool g_gpu_fast_fp64 = false;
 inline size_t g_usable_vram_bytes = 0;
 }  // namespace detail
 
@@ -52,6 +54,7 @@ std::string device_summary_string();
 inline bool is_active() noexcept { return detail::g_gpu_active; }
 inline bool has_int8_imma() noexcept { return detail::g_gpu_int8_imma; }
 inline bool has_fp16_hmma() noexcept { return detail::g_gpu_fp16_hmma; }
+inline bool has_fast_fp64() noexcept { return detail::g_gpu_fast_fp64; }
 inline size_t usable_vram_bytes() noexcept { return detail::g_usable_vram_bytes; }
 #else
 inline void init(const GpuInitOptions& opts) {
@@ -70,6 +73,7 @@ inline std::string device_summary_string() { return "disabled (CPU build)"; }
 inline bool is_active() noexcept { return false; }
 inline bool has_int8_imma() noexcept { return false; }
 inline bool has_fp16_hmma() noexcept { return false; }
+inline bool has_fast_fp64() noexcept { return false; }
 inline size_t usable_vram_bytes() noexcept { return 0; }
 #endif
 
@@ -203,6 +207,39 @@ private:
 
 std::shared_ptr<WoodburyGpuCache> create_woodbury_gpu_cache(
     const QuantizedWoodburyUk& q_uk, bool include_lo_refine);
+
+// Stage 3: Dense FP32 / FP64 linear algebra offload for rSVD (Cholesky-QR, Gram, syevd, rotate).
+class CholeskyQrGpuSession {
+public:
+    CholeskyQrGpuSession();
+    ~CholeskyQrGpuSession();
+    CholeskyQrGpuSession(const CholeskyQrGpuSession&) = delete;
+    CholeskyQrGpuSession& operator=(const CholeskyQrGpuSession&) = delete;
+    CholeskyQrGpuSession(CholeskyQrGpuSession&&) noexcept;
+    CholeskyQrGpuSession& operator=(CholeskyQrGpuSession&&) noexcept;
+
+    bool begin(int m, int k, const float* Y_host, int ldY);
+    bool is_resident() const noexcept;
+    bool compute_gram_lower(const float* Y_host, int ldY, float* G_f_host, int ldG);
+    bool apply_inv_chol_right(const float* L_f_host, int ldL, float* Y_host, int ldY);
+    bool finish(float* Y_host, int ldY);
+    void release() noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+bool syrk_lower_tn_f32_host(int k, int m, const float* A, int ldA, float* G_lower, int ldG);
+bool dpotrf_lower_f64_host(int k, double* G_lower, int ldG, int* lapack_info);
+bool gram_upper_f32_host(
+    int n, int k, const float* A, int ldA, const float* C, int ldC, float* B_out, int ldB);
+bool syevd_upper_f32_host(int k, float* B_in_Z_out, int ldBZ, float* w_asc_out);
+bool syevd_upper_f64_host(int k, double* B_in_Z_out, int ldBZ, double* w_asc_out);
+bool rotate_basis_f32_host(
+    int n, int k_ext, int k_target,
+    float* Q, int ldQ, const float* Z, int ldZ,
+    int* completed_rows = nullptr);
 
 }  // namespace gcta_gpu
 

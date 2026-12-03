@@ -1542,7 +1542,7 @@ public:
                     ? (static_cast<double>(prof_.bed_equiv_bytes) / static_cast<double>(prof_.io_bytes))
                     : 1.0;
                 LOGGER.info(0,
-                    "GRM profile (s): init={:.3f} io_wait={:.3f} count+decode={:.3f} miss={:.3f} gemm={:.3f} flush={:.3f} unpack={:.3f}",
+                    "[grm-profile] GRM profile (s): init={:.3f} io_wait={:.3f} count+decode={:.3f} miss={:.3f} gemm={:.3f} flush={:.3f} unpack={:.3f}",
                     prof_.init_sec, prof_.io_wait_sec, prof_.count_decode_sec,
                     prof_.miss_sec, prof_.gemm_sec, prof_.flush_sec, prof_.pgen_unpack_sec);
                 LOGGER.info(0,
@@ -1550,7 +1550,7 @@ public:
                     comp_mib, raw_mib, ratio);
             } else {
                 LOGGER.info(0,
-                    "GRM profile (s): init={:.3f} io_wait={:.3f} count+decode={:.3f} miss={:.3f} gemm={:.3f} flush={:.3f}",
+                    "[grm-profile] GRM profile (s): init={:.3f} io_wait={:.3f} count+decode={:.3f} miss={:.3f} gemm={:.3f} flush={:.3f}",
                     prof_.init_sec, prof_.io_wait_sec, prof_.count_decode_sec,
                     prof_.miss_sec, prof_.gemm_sec, prof_.flush_sec);
             }

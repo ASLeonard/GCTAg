@@ -51,7 +51,7 @@ inline constexpr int kDefaultColTile = 4096;
 // Whether rSVD sketch/power passes should use 16-bit Tensor/VNNI GEMM by default.
 // Enabled automatically when AOCL-DLP BF16 or CUDA FP16 Tensor Cores are active.
 inline bool default_bf16_sketch() noexcept {
-    return (GCTA_HAS_AOCL_BF16_GEMM != 0) || gcta_gpu::has_fp16_hmma();
+    return gcta_cpu_has_aocl_bf16_gemm() || gcta_gpu::has_fp16_hmma();
 }
 
 struct MatvecStats {
@@ -418,6 +418,11 @@ inline void convert_16_to_16_contiguous(
 
 } // namespace detail
 
+// Guardrail for disk-streamed GPU matvec (ChunkedGrmReader): cap multi-panel
+// passes per sweep so 80-96 GiB GPUs can process N=800k in P<=2..4 disk passes
+// while small-VRAM GPUs avoid --reml-pcg-style disk thrashing.
+inline constexpr int kMaxDiskStreamGpuPanels = 4;
+
 // Unified CPU/GPU tiled symmetric matvec executor shared by dense_upper_symm_f32,
 // chunked_symmetric_matvec_f32, PackedGrmFp16::symm_large_k, and ChunkedGrmReader.
 class SymmTileBackend {
@@ -425,7 +430,7 @@ public:
     enum class Mode : uint8_t { Fp32Cpu, Bf16Cpu, Fp32Gpu, Fp16Gpu };
 
     int init(bool want_16bit, int n, int cols, size_t max_tile_elems,
-             bool allow_gpu, bool require_single_panel,
+             bool allow_gpu, int max_gpu_panels,
              AlignedRawBuffer<uint16_t, 64>* ext16 = nullptr,
              AlignedRawBuffer<float, 64>* ext32 = nullptr)
     {
@@ -438,7 +443,8 @@ public:
                 ? gcta_gpu::SymmTileExecutor::ElemMode::Fp16
                 : gcta_gpu::SymmTileExecutor::ElemMode::Fp32;
             const int p = gpu_exec_.init(gpu_mode, n, cols, max_tile_elems);
-            if (p > 0 && (!require_single_panel || p == cols)) {
+            const int n_panels = (p > 0) ? ((cols + p - 1) / p) : 0;
+            if (p > 0 && (max_gpu_panels <= 0 || n_panels <= max_gpu_panels)) {
                 mode_ = want_16bit ? Mode::Fp16Gpu : Mode::Fp32Gpu;
                 panel_cols_ = p;
                 return p;
@@ -623,7 +629,7 @@ inline Eigen::MatrixXf dense_upper_symm_f32(
         for (bool allow_gpu : {gcta_gpu::has_fp16_hmma() && cols >= 128, false}) {
             if (!allow_gpu && !use_bf16) break;
             SymmTileBackend exec;
-            const int panel_cols = exec.init(use_bf16, n, cols, max_tile_elems, allow_gpu, false);
+            const int panel_cols = exec.init(use_bf16, n, cols, max_tile_elems, allow_gpu, /*max_gpu_panels=*/0);
             if (!use_bf16 && !exec.is_gpu()) break;
             if (!exec.is_gpu()) detail::parallel_zero_matrix(Y);
 
@@ -839,14 +845,14 @@ inline Eigen::MatrixXf chunked_symmetric_matvec_f32(
         const int panel_cols = exec.init(
             use_bf16, n, cols,
             (allow_gpu || use_bf16) ? max_tile_elems : 0,
-            allow_gpu, /*require_single_panel=*/has_sweep);
+            allow_gpu, /*max_gpu_panels=*/has_sweep ? kMaxDiskStreamGpuPanels : 0);
         const bool stage_tiles = exec.is_gpu() || exec.is_16bit();
-        auto sweep = read_tile.begin_sweep(bands);
 
         bool ok = (panel_cols > 0);
         for (int c0 = 0; c0 < cols && ok; c0 += panel_cols) {
             const int cur_cols = std::min(panel_cols, cols - c0);
             if (!exec.begin_panel(c0, cur_cols, X_ptr, ldX, nullptr, Y_ptr, ldY)) { ok = false; break; }
+            auto sweep = read_tile.begin_sweep(bands);
             int slot = 0;
             const bool collect_tr = (c0 == 0);
 

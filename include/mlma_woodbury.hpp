@@ -2555,11 +2555,8 @@ inline void woodbury_xvx_diag_block_fast_i8(
         return;
     }
 
-#if GCTA_HAS_AOCL_S8_GEMM
-    const int kSampleTile = std::min(n, 8388608);
-#else
-    constexpr int kSampleTile = 8192;
-#endif
+    const bool use_aocl_s8 = gcta_cpu_has_aocl_s8_gemm();
+    const int kSampleTile = use_aocl_s8 ? std::min(n, 8388608) : 8192;
 
     std::vector<double> local_norm_sq;
     std::vector<double>& ukx_norm_sq = ukx_norm_sq_scratch ? *ukx_norm_sq_scratch : local_norm_sq;
@@ -2817,16 +2814,14 @@ inline void woodbury_xvx_diag_block_fast_i8(
         int kSnpTile = 0;
         if (snp_tile_override > 0) {
             kSnpTile = std::min(bs, snp_tile_override);
-        } else {
-#if GCTA_HAS_AOCL_S8_GEMM
+        } else if (use_aocl_s8) {
             const size_t budget_cols = eff_p_budget_bytes / (static_cast<size_t>(ldP) * sizeof(int32_t));
             const size_t aligned_cols = (budget_cols / 64ULL) * 64ULL;
             const int max_cols = std::clamp(
                 static_cast<int>(std::min<size_t>(aligned_cols, 65536ULL)), 256, 65536);
             kSnpTile = balanced_snp_tile_cols(bs, max_cols);
-#else
+        } else {
             kSnpTile = balanced_snp_tile_cols(bs, 1024);
-#endif
         }
         const size_t need_p = static_cast<size_t>(ldP) * static_cast<size_t>(kSnpTile);
         if (P_i32.size() < need_p) P_i32.resize(need_p);
@@ -2916,27 +2911,24 @@ inline void refine_adaptive_batch_fast_i8(
         1;
     #endif
 
-#if GCTA_HAS_AOCL_S8_GEMM
-    const int kSampleTile = std::min(n, 8388608);
-    // Cap candidate sub-batch width by the same L3 P_i32 budget used in Stage 1 so
-    // P_hi_cand and P_lo_cand (executed sequentially) never spill L3 on tall Q_lo tiles.
+    const bool use_aocl_s8 = gcta_cpu_has_aocl_s8_gemm();
+    const int kSampleTile = use_aocl_s8 ? std::min(n, 8388608) : 8192;
     size_t max_refine_ldP = 64;
     for (const auto& t : q_uk.tiles) {
         if (t.has_lo_refine) max_refine_ldP = std::max(max_refine_ldP, static_cast<size_t>(woodbury_ldp(t.r_count)));
     }
-    const size_t refine_p_budget = resolve_mlma_p_budget_bytes(0, max_threads);
-    const size_t refine_budget_cols = refine_p_budget / (max_refine_ldP * sizeof(int32_t));
-    const int max_batch_cols = std::clamp(
-        static_cast<int>(std::min<size_t>((refine_budget_cols / 64ULL) * 64ULL, 16384ULL)), 256, 16384);
-    const int kBatchCols = balanced_snp_tile_cols(m_cand, max_batch_cols);
-#else
-    constexpr int kSampleTile = 8192;
-    size_t max_refine_ldP = 64;
-    for (const auto& t : q_uk.tiles) {
-        if (t.has_lo_refine) max_refine_ldP = std::max(max_refine_ldP, static_cast<size_t>(woodbury_ldp(t.r_count)));
+    int kBatchCols = 0;
+    if (use_aocl_s8) {
+        // Cap candidate sub-batch width by the same L3 P_i32 budget used in Stage 1 so
+        // P_hi_cand and P_lo_cand (executed sequentially) never spill L3 on tall Q_lo tiles.
+        const size_t refine_p_budget = resolve_mlma_p_budget_bytes(0, max_threads);
+        const size_t refine_budget_cols = refine_p_budget / (max_refine_ldP * sizeof(int32_t));
+        const int max_batch_cols = std::clamp(
+            static_cast<int>(std::min<size_t>((refine_budget_cols / 64ULL) * 64ULL, 16384ULL)), 256, 16384);
+        kBatchCols = balanced_snp_tile_cols(m_cand, max_batch_cols);
+    } else {
+        kBatchCols = balanced_snp_tile_cols(m_cand, 1024);
     }
-    const int kBatchCols = balanced_snp_tile_cols(m_cand, 1024);
-#endif
 
     int max_refine_rc = 0;
     for (const auto& t : q_uk.tiles) {

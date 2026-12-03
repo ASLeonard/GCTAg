@@ -456,7 +456,7 @@ if(GCTA_USE_CUDA)
         set(CUDAToolkit_ROOT "${CUDA_TOOLKIT_ROOT_DIR}")
     endif()
     find_package(CUDAToolkit REQUIRED)
-    list(APPEND GCTA_CUDA_LIBS CUDA::cublasLt CUDA::cudart)
+    list(APPEND GCTA_CUDA_LIBS CUDA::cublasLt CUDA::cublas CUDA::cusolver CUDA::cudart)
     list(APPEND GCTA_CUDA_INCLUDE_DIRS ${CUDAToolkit_INCLUDE_DIRS})
     list(APPEND GCTA_CUDA_DEFINES GCTA_USE_CUDA GCTA_CUDA_VERSION_STR="${CUDAToolkit_VERSION}")
     if(LINUX AND CUDAToolkit_LIBRARY_DIR)
@@ -871,7 +871,7 @@ if(GCTA_BUILD_BED_TESTS OR GCTA_USE_CUDA)
             ${GCTA_BLAS_DEFINES}
             ${GCTA_CUDA_DEFINES})
         target_link_libraries(test_gpu_cublaslt PRIVATE
-            Eigen3::Eigen Boost::headers OpenMP::OpenMP_CXX Threads::Threads
+            Eigen3::Eigen Spectra Boost::headers OpenMP::OpenMP_CXX Threads::Threads
             ${GCTA_BLAS_LIBS} ${GCTA_CUDA_LIBS})
         target_link_options(test_gpu_cublaslt PRIVATE
             $<$<BOOL:${LINUX}>:LINKER:--disable-new-dtags>)

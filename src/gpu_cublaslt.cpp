@@ -23,6 +23,8 @@
 #ifdef GCTA_USE_CUDA
   #include <cuda_runtime_api.h>
   #include <cublasLt.h>
+  #include <cublas_v2.h>
+  #include <cusolverDn.h>
 #endif
 
 namespace gcta_gpu {
@@ -249,9 +251,12 @@ struct GpuContext {
     std::mutex algo_mu;
     std::mutex edge_mu;
     std::mutex workspace_mu;
+    std::mutex dense_mu;
     GpuDeviceInfo info;
     cublasLtHandle_t lt_handle = nullptr;
     cublasLtMatmulPreference_t pref = nullptr;
+    cublasHandle_t blas_handle = nullptr;
+    cusolverDnHandle_t solver_handle = nullptr;
     cudaStream_t default_stream = nullptr;
     void* workspace_dev = nullptr;
     size_t workspace_bytes = 0;
@@ -264,6 +269,53 @@ struct GpuContext {
 GpuContext& ctx() {
     static GpuContext instance;
     return instance;
+}
+
+bool ensure_blas_handle(GpuContext& c) noexcept {
+    if (c.blas_handle) return true;
+    if (!c.default_stream) return false;
+    cublasHandle_t h = nullptr;
+    if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
+        clear_cuda_sticky_error();
+        return false;
+    }
+    // Strictly IEEE-754 FP32 (never TF32) so Cholesky-QR / Gram / rotate match CPU BLAS accuracy.
+    if (cublasSetStream(h, c.default_stream) != CUBLAS_STATUS_SUCCESS ||
+        cublasSetMathMode(h, CUBLAS_PEDANTIC_MATH) != CUBLAS_STATUS_SUCCESS) {
+        cublasDestroy(h);
+        clear_cuda_sticky_error();
+        return false;
+    }
+    c.blas_handle = h;
+    return true;
+}
+
+bool ensure_solver_handle(GpuContext& c) noexcept {
+    if (c.solver_handle) return true;
+    if (!c.default_stream) return false;
+    cusolverDnHandle_t h = nullptr;
+    if (cusolverDnCreate(&h) != CUSOLVER_STATUS_SUCCESS) {
+        clear_cuda_sticky_error();
+        return false;
+    }
+    if (cusolverDnSetStream(h, c.default_stream) != CUSOLVER_STATUS_SUCCESS) {
+        cusolverDnDestroy(h);
+        clear_cuda_sticky_error();
+        return false;
+    }
+    c.solver_handle = h;
+    return true;
+}
+
+size_t current_avail_vram_bytes() noexcept {
+    const size_t cap = usable_vram_bytes();
+    size_t free_b = cap, total_b = cap;
+    if (!cuda_ok(cudaMemGetInfo(&free_b, &total_b))) {
+        return cap;
+    }
+    const size_t reserve = std::min<size_t>(512ULL << 20, free_b / 10ULL);
+    const size_t safe_free = (free_b > reserve) ? (free_b - reserve) : (free_b / 2ULL);
+    return std::min(cap, safe_free);
 }
 
 bool select_or_query_algo(
@@ -372,7 +424,9 @@ bool run_cublaslt_matmul(
         return false;
     }
 
-    auto elem_sz = [](cudaDataType_t dt) noexcept { return dt == CUDA_R_8I ? 1 : (dt == CUDA_R_16F ? 2 : 4); };
+    auto elem_sz = [](cudaDataType_t dt) noexcept {
+        return dt == CUDA_R_8I ? 1 : (dt == CUDA_R_16F ? 2 : (dt == CUDA_R_64F ? 8 : 4));
+    };
     const AlgoKey key{
         static_cast<int>(compute_type), static_cast<int>(scale_type),
         static_cast<int>(type_a), static_cast<int>(type_b), static_cast<int>(type_c),
@@ -698,6 +752,7 @@ void init(const GpuInitOptions& opts) {
     c.info.active = true;
     c.info.int8_imma = (sm >= 75);
     c.info.fp16_hmma = (sm >= 70);
+    c.info.fast_fp64 = (prop.singleToDoublePrecisionPerfRatio > 0 && prop.singleToDoublePrecisionPerfRatio <= 8);
     c.info.device_id = opts.device_id;
     c.info.sm_major = prop.major;
     c.info.sm_minor = prop.minor;
@@ -710,6 +765,7 @@ void init(const GpuInitOptions& opts) {
     detail::g_gpu_active = true;
     detail::g_gpu_int8_imma = c.info.int8_imma;
     detail::g_gpu_fp16_hmma = c.info.fp16_hmma;
+    detail::g_gpu_fast_fp64 = c.info.fast_fp64;
     detail::g_usable_vram_bytes = usable_b;
 }
 
@@ -718,9 +774,15 @@ void shutdown() noexcept {
     detail::g_gpu_active = false;
     detail::g_gpu_int8_imma = false;
     detail::g_gpu_fp16_hmma = false;
+    detail::g_gpu_fast_fp64 = false;
     detail::g_usable_vram_bytes = 0;
 
     if (c.default_stream) cudaStreamSynchronize(c.default_stream);
+    {
+        std::lock_guard<std::mutex> lk(c.dense_mu);
+        if (c.solver_handle) { cusolverDnDestroy(c.solver_handle); c.solver_handle = nullptr; }
+        if (c.blas_handle)   { cublasDestroy(c.blas_handle); c.blas_handle = nullptr; }
+    }
     {
         std::lock_guard<std::mutex> lk(c.edge_mu);
         for (auto& e : c.edge_dev) e.reset();
@@ -753,11 +815,11 @@ std::string device_summary_string() {
     const GpuDeviceInfo& i = ctx().info;
     if (!i.active) return "inactive (CPU BLAS fallback)";
     return std::format(
-        "GPU {}: {} (SM {}.{}, {} SMs, {:.2f}/{:.2f} GiB VRAM usable, INT8={}, FP16={})",
+        "GPU {}: {} (SM {}.{}, {} SMs, {:.2f}/{:.2f} GiB VRAM usable, INT8={}, FP16={}, FP64={})",
         i.device_id, i.name, i.sm_major, i.sm_minor, i.multi_processor_count,
         static_cast<double>(i.usable_vram_bytes) / static_cast<double>(1ULL << 30),
         static_cast<double>(i.total_vram_bytes) / static_cast<double>(1ULL << 30),
-        i.int8_imma ? "on" : "off", i.fp16_hmma ? "on" : "off");
+        i.int8_imma ? "on" : "off", i.fp16_hmma ? "on" : "off", i.fast_fp64 ? "fast" : "1:64");
 }
 
 bool gemm_s8s8s32_tn_dev(
@@ -1608,6 +1670,533 @@ std::shared_ptr<WoodburyGpuCache> create_woodbury_gpu_cache(const QuantizedWoodb
     return cache->build(q_uk, include_lo_refine) ? cache : nullptr;
 }
 
+namespace {
+
+inline int compute_row_tile_size(int n, size_t bytes_per_row, size_t avail_after_fixed, int cap_rows = 0) noexcept {
+    if (n <= 0 || bytes_per_row == 0) return 0;
+    const size_t raw = avail_after_fixed / bytes_per_row;
+    size_t rb = (n >= 512) ? (raw & ~size_t(255)) : raw;
+    if (rb > static_cast<size_t>(n)) rb = static_cast<size_t>(n);
+    if (cap_rows > 0 && rb > static_cast<size_t>(cap_rows)) rb = static_cast<size_t>(cap_rows);
+    if (rb >= static_cast<size_t>(n)) return n;
+    const size_t min_rb = std::min<size_t>(static_cast<size_t>(n), 512ULL);
+    return (rb >= min_rb) ? static_cast<int>(rb) : 0;
+}
+
+inline void sync_and_clear(cudaStream_t s) noexcept {
+    if (s) cudaStreamSynchronize(s);
+    clear_cuda_sticky_error();
+}
+
+bool syrk_lower_tiled_dev(
+    cublasHandle_t bh, cudaStream_t s,
+    int m, int k, const float* Y_host, int ldY,
+    DeviceBuffer<float>& Y_tile_dev, int tile_rows,
+    float* G_f_dev) noexcept
+{
+    const float one = 1.0f;
+    const float zero = 0.0f;
+    for (int r0 = 0; r0 < m; r0 += tile_rows) {
+        const int rb = std::min(tile_rows, m - r0);
+        if (!copy_2d_sync_stream(Y_tile_dev.data(), rb, Y_host + r0, ldY, rb, k, cudaMemcpyHostToDevice, s)) {
+            sync_and_clear(s);
+            return false;
+        }
+        const float beta = (r0 == 0) ? zero : one;
+        if (cublasSsyrk(bh, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T,
+                        k, rb, &one, Y_tile_dev.data(), rb, &beta, G_f_dev, k) != CUBLAS_STATUS_SUCCESS) {
+            sync_and_clear(s);
+            return false;
+        }
+    }
+    return true;
+}
+
+template <typename T>
+bool syevd_upper_impl(int k, T* B_in_Z_out, int ldBZ, T* w_asc_out) noexcept {
+    if (!is_active() || k <= 0 || !B_in_Z_out || ldBZ < k || !w_asc_out) return false;
+    GpuContext& c = ctx();
+    std::lock_guard<std::mutex> lk(c.dense_mu);
+    if (!ensure_solver_handle(c)) return false;
+
+    const cudaDataType_t dt = std::is_same_v<T, float> ? CUDA_R_32F : CUDA_R_64F;
+    const size_t base_bytes = (static_cast<size_t>(k) * static_cast<size_t>(k) + static_cast<size_t>(k)) * sizeof(T) +
+                              sizeof(int);
+    if (base_bytes >= current_avail_vram_bytes()) return false;
+
+    DeviceBuffer<T> A_dev, W_dev;
+    DeviceBuffer<uint8_t> work_dev;
+    DeviceBuffer<int> info_dev;
+    if (!A_dev.try_allocate(static_cast<size_t>(k) * static_cast<size_t>(k)) ||
+        !W_dev.try_allocate(static_cast<size_t>(k)) ||
+        !info_dev.try_allocate(1)) {
+        return false;
+    }
+
+    cusolverDnParams_t params = nullptr;
+    if (cusolverDnCreateParams(&params) != CUSOLVER_STATUS_SUCCESS) {
+        clear_cuda_sticky_error();
+        return false;
+    }
+    auto destroy_params = [&]() noexcept {
+        if (params) {
+            cusolverDnDestroyParams(params);
+            params = nullptr;
+        }
+    };
+
+    size_t ws_dev_bytes = 0;
+    size_t ws_host_bytes = 0;
+    if (cusolverDnXsyevd_bufferSize(
+            c.solver_handle, params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
+            static_cast<int64_t>(k), dt, A_dev.data(), static_cast<int64_t>(k),
+            dt, W_dev.data(), dt, &ws_dev_bytes, &ws_host_bytes) != CUSOLVER_STATUS_SUCCESS) {
+        destroy_params();
+        clear_cuda_sticky_error();
+        return false;
+    }
+
+    if (ws_dev_bytes > current_avail_vram_bytes() ||
+        (ws_dev_bytes > 0 && !work_dev.try_allocate(ws_dev_bytes))) {
+        destroy_params();
+        return false;
+    }
+
+    std::vector<uint8_t> work_host;
+    if (ws_host_bytes > 0) {
+        try {
+            work_host.resize(ws_host_bytes);
+        } catch (...) {
+            destroy_params();
+            return false;
+        }
+    }
+
+    cudaStream_t s = c.default_stream;
+    if (!copy_2d_sync_stream(A_dev.data(), k, B_in_Z_out, ldBZ, k, k, cudaMemcpyHostToDevice, s)) {
+        sync_and_clear(s);
+        destroy_params();
+        return false;
+    }
+
+    const cusolverStatus_t st = cusolverDnXsyevd(
+        c.solver_handle, params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
+        static_cast<int64_t>(k), dt, A_dev.data(), static_cast<int64_t>(k),
+        dt, W_dev.data(), dt,
+        work_dev.data(), ws_dev_bytes,
+        ws_host_bytes > 0 ? work_host.data() : nullptr, ws_host_bytes,
+        info_dev.data());
+    destroy_params();
+
+    int h_info = -1;
+    if (st != CUSOLVER_STATUS_SUCCESS ||
+        !cuda_ok(cudaMemcpyAsync(&h_info, info_dev.data(), sizeof(int), cudaMemcpyDeviceToHost, s)) ||
+        !cuda_ok(cudaStreamSynchronize(s)) ||
+        h_info != 0) {
+        sync_and_clear(s);
+        return false;
+    }
+
+    if (!copy_2d_sync_stream(B_in_Z_out, ldBZ, A_dev.data(), k, k, k, cudaMemcpyDeviceToHost, s) ||
+        !cuda_ok(cudaMemcpyAsync(w_asc_out, W_dev.data(), static_cast<size_t>(k) * sizeof(T),
+                                 cudaMemcpyDeviceToHost, s)) ||
+        !cuda_ok(cudaStreamSynchronize(s))) {
+        sync_and_clear(s);
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+struct CholeskyQrGpuSession::Impl {
+    int m = 0;
+    int k = 0;
+    int tile_rows = 0;
+    bool resident = false;
+    bool active = false;
+    DeviceBuffer<float> G_f_dev;
+    DeviceBuffer<float> Y_dev;
+
+    void release() noexcept {
+        Y_dev.reset();
+        G_f_dev.reset();
+        m = 0;
+        k = 0;
+        tile_rows = 0;
+        resident = false;
+        active = false;
+    }
+};
+
+CholeskyQrGpuSession::CholeskyQrGpuSession() : impl_(std::make_unique<Impl>()) {}
+CholeskyQrGpuSession::~CholeskyQrGpuSession() = default;
+CholeskyQrGpuSession::CholeskyQrGpuSession(CholeskyQrGpuSession&&) noexcept = default;
+CholeskyQrGpuSession& CholeskyQrGpuSession::operator=(CholeskyQrGpuSession&&) noexcept = default;
+
+bool CholeskyQrGpuSession::begin(int m, int k, const float* Y_host, int ldY) {
+    if (!impl_) return false;
+    impl_->release();
+    if (!is_active() || m <= 0 || k <= 0 || !Y_host || ldY < m) return false;
+
+    GpuContext& c = ctx();
+    std::lock_guard<std::mutex> lk(c.dense_mu);
+    if (!ensure_blas_handle(c)) return false;
+
+    const size_t avail = current_avail_vram_bytes();
+    const size_t g_elems = static_cast<size_t>(k) * static_cast<size_t>(k);
+    const size_t g_bytes = g_elems * sizeof(float);
+    if (avail <= g_bytes) return false;
+
+    const size_t y_elems = static_cast<size_t>(m) * static_cast<size_t>(k);
+    const size_t y_bytes = y_elems * sizeof(float);
+    const size_t row_bytes = static_cast<size_t>(k) * sizeof(float);
+
+    if (!impl_->G_f_dev.try_allocate(g_elems)) return false;
+
+    if (y_bytes <= avail - g_bytes && impl_->Y_dev.try_allocate(y_elems)) {
+        cudaStream_t s = c.default_stream;
+        if (!copy_2d_sync_stream(impl_->Y_dev.data(), m, Y_host, ldY, m, k, cudaMemcpyHostToDevice, s) ||
+            !cuda_ok(cudaStreamSynchronize(s))) {
+            sync_and_clear(s);
+            impl_->release();
+            return false;
+        }
+        impl_->m = m;
+        impl_->k = k;
+        impl_->tile_rows = m;
+        impl_->resident = true;
+        impl_->active = true;
+        return true;
+    }
+
+    const int rb = compute_row_tile_size(m, row_bytes, avail - g_bytes);
+    if (rb <= 0 || !impl_->Y_dev.try_allocate(static_cast<size_t>(rb) * static_cast<size_t>(k))) {
+        impl_->release();
+        return false;
+    }
+    impl_->m = m;
+    impl_->k = k;
+    impl_->tile_rows = rb;
+    impl_->resident = false;
+    impl_->active = true;
+    return true;
+}
+
+bool CholeskyQrGpuSession::is_resident() const noexcept {
+    return impl_ && impl_->active && impl_->resident;
+}
+
+bool CholeskyQrGpuSession::compute_gram_lower(const float* Y_host, int ldY, float* G_f_host, int ldG) {
+    if (!impl_ || !impl_->active || !G_f_host || ldG < impl_->k) return false;
+    if (!impl_->resident && (!Y_host || ldY < impl_->m)) return false;
+
+    GpuContext& c = ctx();
+    std::lock_guard<std::mutex> lk(c.dense_mu);
+    if (!ensure_blas_handle(c)) return false;
+
+    cudaStream_t s = c.default_stream;
+    const float one = 1.0f;
+    const float zero = 0.0f;
+    if (impl_->resident) {
+        if (cublasSsyrk(c.blas_handle, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_T,
+                        impl_->k, impl_->m, &one, impl_->Y_dev.data(), impl_->m,
+                        &zero, impl_->G_f_dev.data(), impl_->k) != CUBLAS_STATUS_SUCCESS) {
+            sync_and_clear(s);
+            return false;
+        }
+    } else {
+        if (!syrk_lower_tiled_dev(c.blas_handle, s, impl_->m, impl_->k, Y_host, ldY,
+                                  impl_->Y_dev, impl_->tile_rows, impl_->G_f_dev.data())) {
+            return false;
+        }
+    }
+
+    if (!copy_2d_sync_stream(G_f_host, ldG, impl_->G_f_dev.data(), impl_->k,
+                             impl_->k, impl_->k, cudaMemcpyDeviceToHost, s) ||
+        !cuda_ok(cudaStreamSynchronize(s))) {
+        sync_and_clear(s);
+        return false;
+    }
+    return true;
+}
+
+bool CholeskyQrGpuSession::apply_inv_chol_right(const float* L_f_host, int ldL, float* Y_host, int ldY) {
+    if (!impl_ || !impl_->active || !L_f_host || ldL < impl_->k) return false;
+    if (!impl_->resident && (!Y_host || ldY < impl_->m)) return false;
+
+    GpuContext& c = ctx();
+    std::lock_guard<std::mutex> lk(c.dense_mu);
+    if (!ensure_blas_handle(c)) return false;
+
+    cudaStream_t s = c.default_stream;
+    if (!copy_2d_sync_stream(impl_->G_f_dev.data(), impl_->k, L_f_host, ldL,
+                             impl_->k, impl_->k, cudaMemcpyHostToDevice, s)) {
+        sync_and_clear(s);
+        return false;
+    }
+
+    const float one = 1.0f;
+    if (impl_->resident) {
+        if (cublasStrsm(c.blas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER,
+                        CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
+                        impl_->m, impl_->k, &one,
+                        impl_->G_f_dev.data(), impl_->k,
+                        impl_->Y_dev.data(), impl_->m) != CUBLAS_STATUS_SUCCESS ||
+            !cuda_ok(cudaStreamSynchronize(s))) {
+            sync_and_clear(s);
+            return false;
+        }
+        return true;
+    }
+
+    for (int r0 = 0; r0 < impl_->m; r0 += impl_->tile_rows) {
+        const int rb = std::min(impl_->tile_rows, impl_->m - r0);
+        if (!copy_2d_sync_stream(impl_->Y_dev.data(), rb, Y_host + r0, ldY, rb, impl_->k,
+                                 cudaMemcpyHostToDevice, s) ||
+            cublasStrsm(c.blas_handle, CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_LOWER,
+                        CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT,
+                        rb, impl_->k, &one,
+                        impl_->G_f_dev.data(), impl_->k,
+                        impl_->Y_dev.data(), rb) != CUBLAS_STATUS_SUCCESS ||
+            !copy_2d_sync_stream(Y_host + r0, ldY, impl_->Y_dev.data(), rb, rb, impl_->k,
+                                 cudaMemcpyDeviceToHost, s) ||
+            !cuda_ok(cudaStreamSynchronize(s))) {
+            sync_and_clear(s);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool CholeskyQrGpuSession::finish(float* Y_host, int ldY) {
+    if (!impl_ || !impl_->active) return false;
+    if (!impl_->resident) {
+        impl_->release();
+        return true;
+    }
+    if (!Y_host || ldY < impl_->m) return false;
+    GpuContext& c = ctx();
+    std::lock_guard<std::mutex> lk(c.dense_mu);
+    cudaStream_t s = c.default_stream;
+    const bool ok =
+        copy_2d_sync_stream(Y_host, ldY, impl_->Y_dev.data(), impl_->m,
+                            impl_->m, impl_->k, cudaMemcpyDeviceToHost, s) &&
+        cuda_ok(cudaStreamSynchronize(s));
+    if (!ok) sync_and_clear(s);
+    impl_->release();
+    return ok;
+}
+
+void CholeskyQrGpuSession::release() noexcept {
+    if (impl_) impl_->release();
+}
+
+bool syrk_lower_tn_f32_host(int k, int m, const float* A, int ldA, float* G_lower, int ldG) {
+    if (!is_active() || k <= 0 || m <= 0 || !A || !G_lower || ldA < m || ldG < k) return false;
+    GpuContext& c = ctx();
+    std::lock_guard<std::mutex> lk(c.dense_mu);
+    if (!ensure_blas_handle(c)) return false;
+
+    const size_t avail = current_avail_vram_bytes();
+    const size_t g_elems = static_cast<size_t>(k) * static_cast<size_t>(k);
+    const size_t g_bytes = g_elems * sizeof(float);
+    if (avail <= g_bytes) return false;
+
+    const int rb = compute_row_tile_size(m, static_cast<size_t>(k) * sizeof(float), avail - g_bytes);
+    if (rb <= 0) return false;
+
+    DeviceBuffer<float> G_dev, A_dev;
+    if (!G_dev.try_allocate(g_elems) || !A_dev.try_allocate(static_cast<size_t>(rb) * static_cast<size_t>(k))) {
+        return false;
+    }
+    cudaStream_t s = c.default_stream;
+    if (!syrk_lower_tiled_dev(c.blas_handle, s, m, k, A, ldA, A_dev, rb, G_dev.data())) {
+        return false;
+    }
+    if (!copy_2d_sync_stream(G_lower, ldG, G_dev.data(), k, k, k, cudaMemcpyDeviceToHost, s) ||
+        !cuda_ok(cudaStreamSynchronize(s))) {
+        sync_and_clear(s);
+        return false;
+    }
+    return true;
+}
+
+bool dpotrf_lower_f64_host(int k, double* G_lower, int ldG, int* lapack_info) {
+    if (!is_active() || k <= 0 || !G_lower || ldG < k || !lapack_info) return false;
+    GpuContext& c = ctx();
+    std::lock_guard<std::mutex> lk(c.dense_mu);
+    if (!ensure_solver_handle(c)) return false;
+
+    const size_t g_elems = static_cast<size_t>(k) * static_cast<size_t>(k);
+    const size_t base_bytes = g_elems * sizeof(double) + sizeof(int);
+    if (base_bytes >= current_avail_vram_bytes()) return false;
+
+    DeviceBuffer<double> G_dev, work_dev;
+    DeviceBuffer<int> info_dev;
+    if (!G_dev.try_allocate(g_elems) || !info_dev.try_allocate(1)) return false;
+
+    int lwork = 0;
+    if (cusolverDnDpotrf_bufferSize(c.solver_handle, CUBLAS_FILL_MODE_LOWER,
+                                    k, G_dev.data(), k, &lwork) != CUSOLVER_STATUS_SUCCESS) {
+        clear_cuda_sticky_error();
+        return false;
+    }
+    const size_t work_elems = static_cast<size_t>(std::max(1, lwork));
+    if (work_elems * sizeof(double) > current_avail_vram_bytes() ||
+        !work_dev.try_allocate(work_elems)) {
+        return false;
+    }
+
+    cudaStream_t s = c.default_stream;
+    if (!copy_2d_sync_stream(G_dev.data(), k, G_lower, ldG, k, k, cudaMemcpyHostToDevice, s)) {
+        sync_and_clear(s);
+        return false;
+    }
+
+    const cusolverStatus_t st = cusolverDnDpotrf(
+        c.solver_handle, CUBLAS_FILL_MODE_LOWER, k, G_dev.data(), k,
+        work_dev.data(), lwork, info_dev.data());
+    int h_info = -1;
+    if (st != CUSOLVER_STATUS_SUCCESS ||
+        !cuda_ok(cudaMemcpyAsync(&h_info, info_dev.data(), sizeof(int), cudaMemcpyDeviceToHost, s)) ||
+        !cuda_ok(cudaStreamSynchronize(s)) ||
+        h_info < 0) {
+        sync_and_clear(s);
+        return false;
+    }
+    *lapack_info = h_info;
+    if (h_info == 0) {
+        if (!copy_2d_sync_stream(G_lower, ldG, G_dev.data(), k, k, k, cudaMemcpyDeviceToHost, s) ||
+            !cuda_ok(cudaStreamSynchronize(s))) {
+            sync_and_clear(s);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool gram_upper_f32_host(
+    int n, int k, const float* A, int ldA, const float* C, int ldC, float* B_out, int ldB)
+{
+    if (!is_active() || n <= 0 || k <= 0 || !A || !C || !B_out || ldA < n || ldC < n || ldB < k) {
+        return false;
+    }
+    GpuContext& c = ctx();
+    std::lock_guard<std::mutex> lk(c.dense_mu);
+    if (!ensure_blas_handle(c)) return false;
+
+    const size_t avail = current_avail_vram_bytes();
+    const size_t b_elems = static_cast<size_t>(k) * static_cast<size_t>(k);
+    const size_t b_bytes = b_elems * sizeof(float);
+    if (avail <= b_bytes) return false;
+
+    const size_t row_bytes = static_cast<size_t>(k) * 2ULL * sizeof(float);
+    const int rb = compute_row_tile_size(n, row_bytes, avail - b_bytes, /*cap_rows=*/32768);
+    if (rb <= 0) return false;
+
+    DeviceBuffer<float> B_dev, A_dev, C_dev;
+    const size_t tile_elems = static_cast<size_t>(rb) * static_cast<size_t>(k);
+    if (!B_dev.try_allocate(b_elems) || !A_dev.try_allocate(tile_elems) || !C_dev.try_allocate(tile_elems)) {
+        return false;
+    }
+
+    cudaStream_t s = c.default_stream;
+    const float one = 1.0f;
+    const float zero = 0.0f;
+    for (int r0 = 0; r0 < n; r0 += rb) {
+        const int cur_rb = std::min(rb, n - r0);
+        if (!copy_2d_sync_stream(A_dev.data(), cur_rb, A + r0, ldA, cur_rb, k, cudaMemcpyHostToDevice, s) ||
+            !copy_2d_sync_stream(C_dev.data(), cur_rb, C + r0, ldC, cur_rb, k, cudaMemcpyHostToDevice, s)) {
+            sync_and_clear(s);
+            return false;
+        }
+        const float beta = (r0 == 0) ? zero : one;
+        if (cublasSgemm(c.blas_handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                        k, k, cur_rb, &one,
+                        A_dev.data(), cur_rb, C_dev.data(), cur_rb,
+                        &beta, B_dev.data(), k) != CUBLAS_STATUS_SUCCESS) {
+            sync_and_clear(s);
+            return false;
+        }
+    }
+
+    if (!copy_2d_sync_stream(B_out, ldB, B_dev.data(), k, k, k, cudaMemcpyDeviceToHost, s) ||
+        !cuda_ok(cudaStreamSynchronize(s))) {
+        sync_and_clear(s);
+        return false;
+    }
+    return true;
+}
+
+bool syevd_upper_f32_host(int k, float* B_in_Z_out, int ldBZ, float* w_asc_out) {
+    return syevd_upper_impl<float>(k, B_in_Z_out, ldBZ, w_asc_out);
+}
+
+bool syevd_upper_f64_host(int k, double* B_in_Z_out, int ldBZ, double* w_asc_out) {
+    return syevd_upper_impl<double>(k, B_in_Z_out, ldBZ, w_asc_out);
+}
+
+bool rotate_basis_f32_host(
+    int n, int k_ext, int k_target,
+    float* Q, int ldQ, const float* Z, int ldZ,
+    int* completed_rows)
+{
+    if (completed_rows) *completed_rows = 0;
+    if (!is_active() || n <= 0 || k_ext <= 0 || k_target <= 0 ||
+        !Q || !Z || ldQ < n || ldZ < k_ext) {
+        return false;
+    }
+
+    GpuContext& c = ctx();
+    std::lock_guard<std::mutex> lk(c.dense_mu);
+    if (!ensure_blas_handle(c)) return false;
+
+    const size_t avail = current_avail_vram_bytes();
+    const size_t z_elems = static_cast<size_t>(k_ext) * static_cast<size_t>(k_target);
+    const size_t z_bytes = z_elems * sizeof(float);
+    if (avail <= z_bytes) return false;
+
+    const size_t row_bytes = (static_cast<size_t>(k_ext) + static_cast<size_t>(k_target)) * sizeof(float);
+    const int rb = compute_row_tile_size(n, row_bytes, avail - z_bytes, /*cap_rows=*/32768);
+    if (rb <= 0) return false;
+
+    DeviceBuffer<float> Z_dev, Q_in_dev, Q_out_dev;
+    if (!Z_dev.try_allocate(z_elems) ||
+        !Q_in_dev.try_allocate(static_cast<size_t>(rb) * static_cast<size_t>(k_ext)) ||
+        !Q_out_dev.try_allocate(static_cast<size_t>(rb) * static_cast<size_t>(k_target))) {
+        return false;
+    }
+
+    cudaStream_t s = c.default_stream;
+    if (!copy_2d_sync_stream(Z_dev.data(), k_ext, Z, ldZ, k_ext, k_target, cudaMemcpyHostToDevice, s)) {
+        sync_and_clear(s);
+        return false;
+    }
+
+    const float one = 1.0f;
+    const float zero = 0.0f;
+    for (int r0 = 0; r0 < n; r0 += rb) {
+        const int cur_rb = std::min(rb, n - r0);
+        if (!copy_2d_sync_stream(Q_in_dev.data(), cur_rb, Q + r0, ldQ, cur_rb, k_ext, cudaMemcpyHostToDevice, s) ||
+            cublasSgemm(c.blas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                        cur_rb, k_target, k_ext, &one,
+                        Q_in_dev.data(), cur_rb, Z_dev.data(), k_ext,
+                        &zero, Q_out_dev.data(), cur_rb) != CUBLAS_STATUS_SUCCESS ||
+            !cuda_ok(cudaStreamSynchronize(s))) {
+            sync_and_clear(s);
+            return false;
+        }
+        if (!copy_2d_sync_stream(Q + r0, ldQ, Q_out_dev.data(), cur_rb, cur_rb, k_target, cudaMemcpyDeviceToHost, s) ||
+            !cuda_ok(cudaStreamSynchronize(s))) {
+            sync_and_clear(s);
+            return false;
+        }
+        if (completed_rows) *completed_rows = r0 + cur_rb;
+    }
+    return true;
+}
+
 #else  // !GCTA_USE_CUDA
 
 bool gemm_s8s8s32_tn_dev(int, int, int, const int8_t*, int, const int8_t*, int, int32_t, int32_t*, int, void*) { return false; }
@@ -1657,6 +2246,28 @@ bool WoodburyGpuCache::build(const QuantizedWoodburyUk&, bool) { return false; }
 bool WoodburyGpuCache::project_snp_block(int, const int8_t*, int, const TileReadyCallback&) { return false; }
 bool WoodburyGpuCache::refine_candidates_batch(int, const int8_t*, int, const RefineTileCallback&) { return false; }
 std::shared_ptr<WoodburyGpuCache> create_woodbury_gpu_cache(const QuantizedWoodburyUk&, bool) { return nullptr; }
+
+struct CholeskyQrGpuSession::Impl {};
+CholeskyQrGpuSession::CholeskyQrGpuSession() = default;
+CholeskyQrGpuSession::~CholeskyQrGpuSession() = default;
+CholeskyQrGpuSession::CholeskyQrGpuSession(CholeskyQrGpuSession&&) noexcept = default;
+CholeskyQrGpuSession& CholeskyQrGpuSession::operator=(CholeskyQrGpuSession&&) noexcept = default;
+bool CholeskyQrGpuSession::begin(int, int, const float*, int) { return false; }
+bool CholeskyQrGpuSession::is_resident() const noexcept { return false; }
+bool CholeskyQrGpuSession::compute_gram_lower(const float*, int, float*, int) { return false; }
+bool CholeskyQrGpuSession::apply_inv_chol_right(const float*, int, float*, int) { return false; }
+bool CholeskyQrGpuSession::finish(float*, int) { return false; }
+void CholeskyQrGpuSession::release() noexcept {}
+
+bool syrk_lower_tn_f32_host(int, int, const float*, int, float*, int) { return false; }
+bool dpotrf_lower_f64_host(int, double*, int, int*) { return false; }
+bool gram_upper_f32_host(int, int, const float*, int, const float*, int, float*, int) { return false; }
+bool syevd_upper_f32_host(int, float*, int, float*) { return false; }
+bool syevd_upper_f64_host(int, double*, int, double*) { return false; }
+bool rotate_basis_f32_host(int, int, int, float*, int, const float*, int, int* completed_rows) {
+    if (completed_rows) *completed_rows = 0;
+    return false;
+}
 
 #endif  // GCTA_USE_CUDA
 

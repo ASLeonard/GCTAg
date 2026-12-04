@@ -1285,14 +1285,21 @@ int SymmTileExecutor::init(ElemMode mode, int n, int cols, size_t max_tile_elems
     impl_->max_tile_elems = max_tile_elems;
 
     const size_t tile_bytes = max_tile_elems * impl_->elem_b;
-    const size_t usable = usable_vram_bytes();
+    const size_t usable = current_avail_vram_bytes();
     const size_t xy_per_col_bytes = static_cast<size_t>(impl_->ld_xy) * (impl_->elem_b + sizeof(float));
     const size_t min_cols = std::min<size_t>(64ULL, static_cast<size_t>(cols));
     if (2ULL * tile_bytes + xy_per_col_bytes * min_cols > usable || !impl_->sync.ensure()) return 0;
 
     const size_t avail_for_xy = usable - 2ULL * tile_bytes;
-    int p_cols = static_cast<int>(std::min<size_t>(cols, std::max<size_t>(1, avail_for_xy / xy_per_col_bytes)));
-    if (p_cols < cols) p_cols = std::min(cols, std::max(64, (p_cols / 64) * 64));
+    int max_p_cols = static_cast<int>(std::min<size_t>(cols, std::max<size_t>(1, avail_for_xy / xy_per_col_bytes)));
+    if (max_p_cols < cols) max_p_cols = std::min(cols, std::max(64, (max_p_cols / 64) * 64));
+
+    int n_panels = (max_p_cols > 0) ? ((cols + max_p_cols - 1) / max_p_cols) : 1;
+    int p_cols = max_p_cols;
+    if (n_panels > 1) {
+        const int bal = round_up_i((cols + n_panels - 1) / n_panels, 64);
+        p_cols = std::clamp(bal, 64, max_p_cols);
+    }
 
     while (p_cols >= 64 || p_cols == cols) {
         const size_t xy_elems = static_cast<size_t>(impl_->ld_xy) * p_cols;
@@ -1307,7 +1314,9 @@ int SymmTileExecutor::init(ElemMode mode, int n, int cols, size_t max_tile_elems
         impl_->t_dev[0].reset();
         impl_->t_dev[1].reset();
         if (p_cols <= 64) { release(); return 0; }
-        p_cols = std::max(64, (p_cols / 2) & ~63);
+        ++n_panels;
+        const int next_p = round_up_i((cols + n_panels - 1) / n_panels, 64);
+        p_cols = (next_p < p_cols) ? std::max(64, next_p) : std::max(64, (p_cols - 64) & ~63);
     }
     if (!impl_->t_host[0].ensure(tile_bytes) || !impl_->t_host[1].ensure(tile_bytes)) {
         release();

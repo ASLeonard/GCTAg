@@ -1151,8 +1151,8 @@ public:
             const size_t km_bytes =
                 static_cast<size_t>(grm_n_) * static_cast<size_t>(pad_kmajor_ldk(static_cast<int>(eff_block_cap)));
             const size_t usable_vram = gcta_gpu::usable_vram_bytes();
-            if (usable_vram > 2ULL * km_bytes + (256ULL << 20)) {
-                const size_t cap = usable_vram - 2ULL * km_bytes - (128ULL << 20);
+            if (usable_vram > 2ULL * km_bytes + (384ULL << 20)) {
+                const size_t cap = usable_vram - 2ULL * km_bytes - (256ULL << 20);
                 if (cap >= static_cast<size_t>(part_re_) * sizeof(int32_t) * 16ULL) {
                     gpu_c_cap_bytes = cap;
                     if (!tiling_enabled_ &&
@@ -1191,7 +1191,10 @@ public:
             std::vector<size_t> tmp_offs;
             int sim_rs = part_rs_;
             while (sim_rs < part_re_) {
-                const int sim_re = solve_tile_budget_end(sim_rs, part_re_, budget_elems);
+                int sim_re = solve_tile_budget_end(sim_rs, part_re_, budget_elems);
+                if (gpu_c_cap_bytes > 0 && allow_i32_mode_) {
+                    sim_re = fit_tile_end_to_gpu_vram(sim_rs, sim_re, gpu_c_cap_bytes / sizeof(int32_t));
+                }
                 if (sim_re <= sim_rs) {
                     const uint64_t need_bytes = static_cast<uint64_t>(sim_rs + 1) * static_cast<uint64_t>(tile_plan_bpe);
                     LOGGER.error(0, "--GRM-tile-budget is too small: the next row (sample offset {}) alone needs {:.3f} GB ({:.0f} B/elem), but the budget is only {:.3f} GB. Increase --GRM-tile-budget.",
@@ -1269,6 +1272,9 @@ public:
                     cur_budget_elems = std::min(cur_budget_elems, static_cast<double>(gpu_c_cap_bytes) / 4.0);
                 }
                 re = solve_tile_budget_end(rs, part_re_, cur_budget_elems);
+                if (gpu_c_cap_bytes > 0 && allow_i32_mode_ && !effective_missing) {
+                    re = fit_tile_end_to_gpu_vram(rs, re, gpu_c_cap_bytes / sizeof(int32_t));
+                }
                 if (re <= rs) {
                     const uint64_t need_bytes = static_cast<uint64_t>(rs + 1) * static_cast<uint64_t>(cur_bpe);
                     LOGGER.error(0, "--GRM-tile-budget is too small: the next row (sample offset {}) alone needs {:.3f} GB ({:.0f} B/elem), but the budget is only {:.3f} GB. Increase --GRM-tile-budget.",
@@ -1966,6 +1972,32 @@ private:
         return total_elems;
     }
 
+    int fit_tile_end_to_gpu_vram(int rs, int re, size_t max_c_i32_elems) const {
+        if (re <= rs || max_c_i32_elems == 0) return re;
+        std::vector<int> tmp_lds;
+        std::vector<size_t> tmp_offs;
+        if (compute_tile_strip_layout(rs, re, /*as_i32=*/true, tmp_lds, tmp_offs) <= max_c_i32_elems) {
+            return re;
+        }
+        int lo = rs + 1;
+        int hi = re - 1;
+        int best = rs;
+        while (lo <= hi) {
+            const int mid = lo + (hi - lo) / 2;
+            if (compute_tile_strip_layout(rs, mid, /*as_i32=*/true, tmp_lds, tmp_offs) <= max_c_i32_elems) {
+                best = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if (best > rs && best < part_re_) {
+            const int aligned = best & ~15;
+            if (aligned > rs) best = aligned;
+        }
+        return best;
+    }
+
     void allocate_strips(bool as_i32) {
         const auto t_alloc0 = cfg_.profile ? Clock::now() : Clock::time_point{};
         clear_strip_views();
@@ -1993,8 +2025,14 @@ private:
             if (gcta_gpu::has_int8_imma() && !opts_.sparse_cutoff.has_value()) {
                 const size_t eff_block_cap = std::min<size_t>(
                     static_cast<size_t>(cfg_.n_marker_block), std::max<size_t>(1, all_locs_.size()));
-                (void)gpu_session_.begin_tile(
-                    need_elems, tile_cols_, pad_kmajor_ldk(static_cast<int>(eff_block_cap)));
+                if (!gpu_session_.begin_tile(
+                        need_elems, tile_cols_, pad_kmajor_ldk(static_cast<int>(eff_block_cap)))) {
+                    LOGGER.w(0, "GPU VRAM-resident tile init failed for rows " +
+                                std::to_string(tile_rs_) + "-" + std::to_string(tile_re_ - 1) +
+                                " (C_i32=" +
+                                std::to_string((need_elems * sizeof(int32_t)) >> 20) +
+                                " MiB); falling back to CPU INT8 GEMM.");
+                }
             }
         } else {
             gpu_session_.release();

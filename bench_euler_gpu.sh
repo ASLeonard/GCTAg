@@ -35,7 +35,9 @@ fi
 DEFAULT_BIN="/cluster/work/pausch/alex/software/GCTA/binaries_GPU/GCTAg_83659d1"
 DEFAULT_75K_BFILE="/cluster/work/pausch/alex/GCTAg/MANUSCRIPT_RESULTS/bench_BTA5_n75000_m600000/n75000_m600000"
 DEFAULT_150K_BFILE="/cluster/work/pausch/alex/GCTAg/MANUSCRIPT_RESULTS/bench_BTA5_n150000_m600000/n150000_m600000"
+DEFAULT_885K_BFILE="/cluster/work/pausch/alex/GCTAg/PETASCALE/data/FLECKVIEH.HD"
 DEFAULT_PHENO="/cluster/work/pausch/alex/GCTAg/MANUSCRIPT_RESULTS/bench_BTA5_n75000_m600000/SCS_pure.pheno"
+DEFAULT_885K_PHENO="/cluster/work/pausch/alex/GCTAg/PETASCALE/data/sim_h2_0.40.pheno"
 
 DATASET="${DATASET:-75k}"
 MODE="${MODE:-ab}"                 # ab | gpu | cpu
@@ -56,8 +58,11 @@ THREADS="${THREADS:-${SLURM_CPUS_PER_TASK:-16}}"
 PCA_K="${PCA_K:-128}"              # >= 128 exercises GPU SymmTileExecutor in Stage 2
 WB_K="${WB_K:-20000}"              # Woodbury rank for real datasets (MP for syn)
 SEED="${SEED:-13582515}"
-MLMA_STREAM_BUDGET="${MLMA_STREAM_BUDGET:-2}"
-GRM_TILE_BUDGET="${GRM_TILE_BUDGET:-}" # auto: 0 for 75k/syn, 32 for 150k (fits 64 GiB CPU pass)
+MLMA_STREAM_BUDGET="${MLMA_STREAM_BUDGET:-}"  # auto: 8 for 885k, 2 otherwise
+GRM_TILE_BUDGET="${GRM_TILE_BUDGET:-}" # auto: 0 for 75k/syn, 32 for 150k, 130 for 885k
+GRM_CHUNKED_BUDGET="${GRM_CHUNKED_BUDGET:-}" # auto: 64 for 885k, 0 (--grm-fp16) otherwise
+GRM_READ_MODE="${GRM_READ_MODE:-direct}"
+GRM_READ_THREADS="${GRM_READ_THREADS:-8}"
 USE_QCOVAR="${USE_QCOVAR:-1}"      # 1 = slice top QCOVAR_PCS PCs from Stage 2 as --qcovar for Stage 3/4
 QCOVAR_PCS="${QCOVAR_PCS:-6}"      # Matches bench_euler_192_stages234.sh (6 PCs + intercept = 7 fixed effects)
 QCOVAR="${QCOVAR:-}"               # Optional precomputed --qcovar file when Stage 2 is skipped
@@ -70,7 +75,7 @@ Usage: bench_euler_gpu.sh [OPTIONS]
 4-stage Euler GPU benchmark (Stage 1: grm make, Stage 2: pca, Stage 3: reml, Stage 4: mlma).
 
 Options:
-  --dataset <75k|150k|syn>  Dataset preset (default: 75k; override paths via BFILE/PHENO)
+  --dataset <75k|150k|885k|syn>  Dataset preset (default: 75k; override paths via BFILE/PHENO)
   --gpu-only                Run only GPU commands (skip --no-gpu baseline & A/B parity)
   --cpu-only                Run only --no-gpu CPU commands
   --stages <1,2,3,4|1,2,34> Comma-separated stages: 3+4 split or 34/inline fused REML+MLMA (default: 1,2,3,4)
@@ -92,7 +97,10 @@ Environment overrides:
   WORK_DIR                  Fast scratch dir for large GRM/REML/MLMA intermediates ($TMPDIR)
   THREADS                   OpenMP threads (default: ${SLURM_CPUS_PER_TASK:-16})
   PCA_K / WB_K / SEED       PCA PCs (default: 128) / Woodbury rank (default: 20000) / RNG seed
-  GRM_TILE_BUDGET           GB cap for Stage 1 GRM tiling (auto: 0 for 75k, 32 for 150k)
+  GRM_TILE_BUDGET           GB cap for Stage 1 GRM tiling (auto: 0 for 75k, 32 for 150k, 130 for 885k)
+  GRM_CHUNKED_BUDGET        GB cap for disk-streamed GRM in Stage 2/3/34 (auto: 64 for 885k, 0=dense --grm-fp16)
+  GRM_READ_MODE/THREADS     Chunked GRM I/O mode/threads (defaults: direct / 8)
+  MLMA_STREAM_BUDGET        GB budget for Stage 4 SNP streaming block (auto: 8 for 885k, 2 otherwise)
   GPU_VRAM_GB / GPU_DEVICE  Forwarded as --gpu-vram-gb / --gpu-device
   SKIP_BUILD                1 = use BIN_PATH directly, 0 = build in BUILD_DIR
 EOF
@@ -167,10 +175,10 @@ case "${MODE}" in
 esac
 
 case "${DATASET}" in
-    75k|150k|syn) ;;
+    75k|150k|885k|syn) ;;
     *)
         if [[ -z "${BFILE:-}" ]]; then
-            echo "ERROR: Invalid DATASET='${DATASET}' (expected 75k|150k|syn)." >&2
+            echo "ERROR: Invalid DATASET='${DATASET}' (expected 75k|150k|885k|syn)." >&2
             exit 2
         fi
         ;;
@@ -227,6 +235,7 @@ if [[ -z "${WORK_DIR}" ]]; then
     _need_gb=2
     [[ "${DATASET}" == "75k" ]] && _need_gb=40
     [[ "${DATASET}" == "150k" ]] && _need_gb=100
+    [[ "${DATASET}" == "885k" ]] && _need_gb=850
     _avail_gb=0
     if [[ -d "${_tmp_base}" && -w "${_tmp_base}" ]]; then
         _avail_kb=$(df -Pk "${_tmp_base}" 2>/dev/null | awk 'NR==2{print $4}')
@@ -249,6 +258,9 @@ elif [[ "${DATASET}" == "75k" ]]; then
 elif [[ "${DATASET}" == "150k" ]]; then
     BFILE="${DEFAULT_150K_BFILE}"
     PHENO="${PHENO:-${DEFAULT_PHENO}}"
+elif [[ "${DATASET}" == "885k" ]]; then
+    BFILE="${DEFAULT_885K_BFILE}"
+    PHENO="${PHENO:-${DEFAULT_885K_PHENO}}"
 else
     BFILE="${WORK_DIR}/syn_data"
     PHENO="${PHENO:-${WORK_DIR}/syn_data.pheno}"
@@ -256,11 +268,37 @@ else
 fi
 
 if [[ -z "${GRM_TILE_BUDGET}" ]]; then
-    if [[ "${DATASET}" == "150k" ]]; then
+    if [[ "${DATASET}" == "885k" ]]; then
+        GRM_TILE_BUDGET=130
+    elif [[ "${DATASET}" == "150k" ]]; then
         GRM_TILE_BUDGET=32
     else
         GRM_TILE_BUDGET=0
     fi
+fi
+
+if [[ -z "${GRM_CHUNKED_BUDGET}" ]]; then
+    if [[ "${DATASET}" == "885k" ]]; then
+        GRM_CHUNKED_BUDGET=64
+    else
+        GRM_CHUNKED_BUDGET=0
+    fi
+fi
+
+if [[ -z "${MLMA_STREAM_BUDGET}" ]]; then
+    if [[ "${DATASET}" == "885k" ]]; then
+        MLMA_STREAM_BUDGET=8
+    else
+        MLMA_STREAM_BUDGET=2
+    fi
+fi
+
+if awk "BEGIN{exit !(${GRM_CHUNKED_BUDGET} > 0)}"; then
+    GRM_IO_FLAGS=(--grm-chunked-budget "${GRM_CHUNKED_BUDGET}" --grm-read-mode "${GRM_READ_MODE}" --grm-read-threads "${GRM_READ_THREADS}")
+    GRM_IO_DESC="--grm-chunked-budget ${GRM_CHUNKED_BUDGET}"
+else
+    GRM_IO_FLAGS=(--grm-fp16)
+    GRM_IO_DESC="--grm-fp16"
 fi
 
 mkdir -p "${OUT_DIR}" "${WORK_DIR}"
@@ -268,7 +306,7 @@ mkdir -p "${OUT_DIR}" "${WORK_DIR}"
 echo "=== Euler GPU Benchmark Config ==="
 echo "Host       : $(hostname 2>/dev/null || echo unknown)"
 echo "Dataset    : ${DATASET} (bfile=${BFILE}, pheno=${PHENO})"
-echo "Mode/Stages: mode=${MODE}, stages=${STAGES}, threads=${THREADS}, pca_k=${PCA_K}, wb_k=${WB_K}, grm_tile_gb=${GRM_TILE_BUDGET}"
+echo "Mode/Stages: mode=${MODE}, stages=${STAGES}, threads=${THREADS}, pca_k=${PCA_K}, wb_k=${WB_K}, grm_tile_gb=${GRM_TILE_BUDGET}, grm_chunked_gb=${GRM_CHUNKED_BUDGET}, mlma_stream_gb=${MLMA_STREAM_BUDGET}"
 echo "Binary     : ${BIN_PATH} (skip_build=${SKIP_BUILD})"
 echo "Work/Out   : work=${WORK_DIR} | out=${OUT_DIR}"
 if [[ "${DRY_RUN}" -eq 0 ]]; then
@@ -575,13 +613,16 @@ if [[ "${RUN_S1}" -eq 1 ]]; then
 fi
 
 if [[ "${RUN_S2}" -eq 1 ]]; then
-    echo "=== Stage 2: PCA (--grm-fp16 --fast --pcs ${PCA_K}) ==="
+    echo "=== Stage 2: PCA (${GRM_IO_DESC} --fast --pcs ${PCA_K}) ==="
     for v in "${VARIANTS[@]}"; do
         set_stage_flags "${v}"
         pca_out="${WORK_DIR}/pca_${v}"
-        run_timed "Stage2" "${v}" "${vflags[@]}" \
-            pca --grm "$(grm_prefix_for "${v}")" --grm-fp16 --fast --pcs "${PCA_K}" \
-            --eigenvec-format both --seed "${SEED}" --pca-profile --out "${pca_out}"
+        s2_args=("${vflags[@]}" pca --grm "$(grm_prefix_for "${v}")" "${GRM_IO_FLAGS[@]}" --fast --pcs "${PCA_K}"
+            --eigenvec-format both --seed "${SEED}" --pca-profile --out "${pca_out}")
+        if [[ "${v}" == "gpu" ]]; then
+            s2_args+=(--pca-matvec-mode tiled)
+        fi
+        run_timed "Stage2" "${v}" "${s2_args[@]}"
         if [[ "${DRY_RUN}" -eq 0 && -f "${pca_out}.eigenval" ]]; then
             cp "${pca_out}.eigenval" "${OUT_DIR}/pca_${v}.eigenval"
         fi
@@ -594,11 +635,11 @@ if [[ "${RUN_S2}" -eq 1 ]]; then
 fi
 
 if [[ "${RUN_S3}" -eq 1 ]]; then
-    echo "=== Stage 3: REML (Woodbury .grm.f16, K=${WB_K}, qcovar=${USE_QCOVAR}) ==="
+    echo "=== Stage 3: REML (Woodbury .grm.f16 [${GRM_IO_DESC}], K=${WB_K}, qcovar=${USE_QCOVAR}) ==="
     for v in "${VARIANTS[@]}"; do
         set_stage_flags "${v}"
         reml_out="${WORK_DIR}/reml_${v}"
-        s3_args=(reml --bfile "${BFILE}" --grm "$(grm_prefix_for "${v}")" --grm-fp16
+        s3_args=(reml --bfile "${BFILE}" --grm "$(grm_prefix_for "${v}")" "${GRM_IO_FLAGS[@]}"
             --pheno "${PHENO}" --fast --woodbury-basis "${WB_K}"
             --seed "${SEED}" --reml-profile --out "${reml_out}")
         if [[ "${USE_QCOVAR}" -eq 1 ]]; then
@@ -629,11 +670,11 @@ if [[ "${RUN_S4}" -eq 1 ]]; then
 fi
 
 if [[ "${RUN_S34}" -eq 1 ]]; then
-    echo "=== Stage 3+4 In-Memory: REML + MLMA (.grm.f16, K=${WB_K}, stream-budget=${MLMA_STREAM_BUDGET}G, qcovar=${USE_QCOVAR}) ==="
+    echo "=== Stage 3+4 In-Memory: REML + MLMA (.grm.f16 [${GRM_IO_DESC}], K=${WB_K}, stream-budget=${MLMA_STREAM_BUDGET}G, qcovar=${USE_QCOVAR}) ==="
     for v in "${VARIANTS[@]}"; do
         set_stage_flags "${v}"
         mlma_out="${WORK_DIR}/mlma_${v}"
-        s34_args=(mlma --bfile "${BFILE}" --grm "$(grm_prefix_for "${v}")" --grm-fp16
+        s34_args=(mlma --bfile "${BFILE}" --grm "$(grm_prefix_for "${v}")" "${GRM_IO_FLAGS[@]}"
             --pheno "${PHENO}" --stream-budget "${MLMA_STREAM_BUDGET}"
             --fast --woodbury-basis "${WB_K}" --seed "${SEED}"
             --reml-profile --mlma-profile --out "${mlma_out}")

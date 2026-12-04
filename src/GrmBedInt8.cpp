@@ -1148,8 +1148,9 @@ public:
         if (gcta_gpu::has_int8_imma() && allow_i32_mode_ && !is_sparse) {
             const size_t eff_block_cap = std::min<size_t>(
                 static_cast<size_t>(cfg_.n_marker_block), std::max<size_t>(1, all_locs_.size()));
+            const size_t kmajor_rows = static_cast<size_t>((grm_n_ + 15) & ~15);
             const size_t km_bytes =
-                static_cast<size_t>(grm_n_) * static_cast<size_t>(pad_kmajor_ldk(static_cast<int>(eff_block_cap)));
+                kmajor_rows * static_cast<size_t>(pad_kmajor_ldk(static_cast<int>(eff_block_cap)));
             const size_t usable_vram = gcta_gpu::usable_vram_bytes();
             if (usable_vram > 2ULL * km_bytes + (384ULL << 20)) {
                 const size_t cap = usable_vram - 2ULL * km_bytes - (256ULL << 20);
@@ -1914,13 +1915,21 @@ private:
             }
         }
         const int max_ldK = pad_kmajor_ldk(static_cast<int>(eff_block_cap));
-        const size_t kmajor_elems = static_cast<size_t>(max_ldK) * static_cast<size_t>(grm_n_);
+        const int kmajor_rows = (grm_n_ + 15) & ~15;
+        const size_t kmajor_elems = static_cast<size_t>(kmajor_rows) * static_cast<size_t>(max_ldK);
         if (!kmajor_bufs_[0].ensure(kmajor_elems, /*parallel_first_touch=*/true)) {
             LOGGER.e(0, "can't allocate enough memory for the transposed int8 genotype buffer.");
+        }
+        if (kmajor_rows > grm_n_) {
+            const size_t tail_off = static_cast<size_t>(grm_n_) * static_cast<size_t>(max_ldK);
+            std::memset(kmajor_bufs_[0].data() + tail_off, 0, kmajor_elems - tail_off);
         }
         if (gcta_gpu::has_int8_imma()) {
             if (!kmajor_bufs_[1].ensure(kmajor_elems, /*parallel_first_touch=*/true)) {
                 LOGGER.w(0, "Could not allocate second host kmajor buffer for async GPU overlap; continuing single-buffered.");
+            } else if (kmajor_rows > grm_n_) {
+                const size_t tail_off = static_cast<size_t>(grm_n_) * static_cast<size_t>(max_ldK);
+                std::memset(kmajor_bufs_[1].data() + tail_off, 0, kmajor_elems - tail_off);
             }
             for (size_t i = 0; i < kmajor_bufs_.size(); ++i) {
                 if (kmajor_bufs_[i].data()) {
@@ -1994,9 +2003,11 @@ private:
             const int ld = as_i32
                 ? (is_rowmajor ? pad_strip_ld_i32(cols_s) : pad_strip_ld_i32(rows_s))
                 : (is_rowmajor ? pad_strip_ld_f64(cols_s) : pad_strip_ld_f64(rows_s));
+            const int alloc_rows = as_i32 ? ((rows_s + 15) & ~15) : rows_s;
+            const int alloc_cols = as_i32 ? ((cols_s + 15) & ~15) : cols_s;
             const size_t elems = is_rowmajor
-                ? (static_cast<size_t>(rows_s) * static_cast<size_t>(ld))
-                : (static_cast<size_t>(cols_s) * static_cast<size_t>(ld));
+                ? (static_cast<size_t>(alloc_rows) * static_cast<size_t>(ld))
+                : (static_cast<size_t>(alloc_cols) * static_cast<size_t>(ld));
             const size_t aligned_elems = ((elems + align_elems - 1ULL) / align_elems) * align_elems;
             lds_out[static_cast<size_t>(s)] = ld;
             offs_out[static_cast<size_t>(s)] = total_elems;
@@ -2611,7 +2622,10 @@ private:
                         cfg_.diag_block, beta,
                         cur_strip_offs_, strip_ld_,
                         /*async_host_return=*/use_async_gpu_slot)) {
-                    LOGGER.e(0, "GPU INT8 GRM accumulation failed.");
+                    const std::string detail = gpu_session_.last_error();
+                    LOGGER.e(0, detail.empty()
+                                    ? std::string("GPU INT8 GRM accumulation failed.")
+                                    : (std::string("GPU INT8 GRM accumulation failed: ") + detail));
                 }
                 if (use_async_gpu_slot) {
                     kmajor_slot_ ^= 1;

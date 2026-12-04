@@ -438,7 +438,8 @@ void test_gpu_grm_int8_session() {
     std::mt19937 rng(456);
     std::uniform_int_distribution<int> d_g(-2, 2);
 
-    auto run_session_case = [&](int n, int tile_rs, int strip_rows, int diag_block, int f64_rows, int f64_cols) {
+    auto run_session_case = [&](int n, int tile_rs, int strip_rows, int diag_block,
+                                int f64_rows, int f64_cols, bool pad16_strips = false) {
         const int tile_rows = n - tile_rs;
         const int blocks[] = {31, 47, 19};
         const int ldK = 64;
@@ -473,9 +474,11 @@ void test_gpu_grm_int8_session() {
                     const int global_r0 = tile_rs + r0;
                     const int total_cols = global_r0 + rows;
                     const int dim_ld = is_rowmajor ? ((total_cols + 15) / 16 * 16) : ((rows + 15) / 16 * 16);
+                    const int alloc_rows = pad16_strips ? ((rows + 15) & ~15) : rows;
+                    const int alloc_cols = pad16_strips ? ((total_cols + 15) & ~15) : total_cols;
                     strip_offs.push_back(total_elems);
                     strip_lds.push_back(dim_ld);
-                    total_elems += static_cast<size_t>(dim_ld) * (is_rowmajor ? rows : total_cols);
+                    total_elems += static_cast<size_t>(dim_ld) * (is_rowmajor ? alloc_rows : alloc_cols);
                 }
 
                 for (bool use_async_ping_pong : {false, true}) {
@@ -582,6 +585,41 @@ void test_gpu_grm_int8_session() {
     run_session_case(/*n=*/73, /*tile_rs=*/16, /*strip_rows=*/24, /*diag_block=*/32, /*f64_rows=*/24, /*f64_cols=*/16);
     // Multi-block syrk_lower_tn (rows > 64 -> rem > 0) + unaligned f64 strip/syrk
     run_session_case(/*n=*/165, /*tile_rs=*/19, /*strip_rows=*/80, /*diag_block=*/64, /*f64_rows=*/77, /*f64_cols=*/19);
+    // Odd-N tail-strip (138 % 16 == 10, matching 885194 % 16 == 10) for both unpadded and pad16-inplace strips
+    run_session_case(/*n=*/138, /*tile_rs=*/80, /*strip_rows=*/32, /*diag_block=*/32, /*f64_rows=*/26, /*f64_cols=*/40, /*pad16_strips=*/false);
+    run_session_case(/*n=*/138, /*tile_rs=*/80, /*strip_rows=*/32, /*diag_block=*/32, /*f64_rows=*/26, /*f64_cols=*/40, /*pad16_strips=*/true);
+
+    // Multi-tile session shrink check (larger tile followed by smaller tail tile on same GrmInt8GpuSession)
+    {
+        const int n = 138, K = 32, ldK = 64;
+        std::vector<int8_t> km(static_cast<size_t>(n) * ldK, 0);
+        for (int i = 0; i < n; ++i)
+            for (int k = 0; k < K; ++k)
+                km[static_cast<size_t>(i) * ldK + k] = static_cast<int8_t>(d_g(rng));
+
+        gcta_gpu::GrmInt8GpuSession sess;
+        for (const auto& [rs, re] : std::array<std::pair<int, int>, 2>{{{0, 112}, {112, 138}}}) {
+            const int rows = re - rs;
+            const int ld = (re + 15) & ~15;
+            const size_t elems = static_cast<size_t>((rows + 15) & ~15) * ld;
+            std::vector<size_t> offs{0};
+            std::vector<int> lds{ld};
+            CHECK_TRUE(sess.begin_tile(elems, n, ldK));
+            CHECK_TRUE(sess.accumulate_block_i32(K, n, ldK, km.data(), rs, rows, rows, true, true, 32, 0, offs, lds));
+            std::vector<int32_t> slab(elems, 0);
+            CHECK_TRUE(sess.download_c_i32(slab.data(), elems));
+            for (int lr = 0; lr < rows; ++lr) {
+                const int gi = rs + lr;
+                for (int gj = 0; gj <= gi; ++gj) {
+                    int32_t ref = 0;
+                    for (int k = 0; k < K; ++k)
+                        ref += static_cast<int32_t>(km[static_cast<size_t>(gi) * ldK + k]) *
+                               static_cast<int32_t>(km[static_cast<size_t>(gj) * ldK + k]);
+                    CHECK_EQ(slab[static_cast<size_t>(lr) * ld + gj], ref);
+                }
+            }
+        }
+    }
 
     std::cout << "[PASS] GPU GrmInt8GpuSession Fused/Multi-block Syrk RowMajor/ColMajor parity\n";
 }

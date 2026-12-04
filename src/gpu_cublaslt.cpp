@@ -1003,6 +1003,7 @@ struct GrmInt8GpuSession::Impl {
     int cur_slot = 0;
     bool resident_c = false;
     bool h2d_inflight[2]{false, false};
+    std::string last_err;
 
     void release_all() noexcept {
         if (sync.stream_a) cudaStreamSynchronize(sync.stream_a);
@@ -1015,6 +1016,7 @@ struct GrmInt8GpuSession::Impl {
         resident_c = false;
         h2d_inflight[0] = h2d_inflight[1] = false;
         cur_slot = 0;
+        last_err.clear();
         clear_cuda_sticky_error();
     }
 
@@ -1032,6 +1034,7 @@ void GrmInt8GpuSession::release() noexcept {
 
 bool GrmInt8GpuSession::begin_tile(size_t c_i32_elems, int decode_rows, int max_ldK) {
     if (!impl_) return false;
+    impl_->last_err.clear();
     if (!has_int8_imma() || c_i32_elems == 0 || decode_rows <= 0 || max_ldK <= 0 || !impl_->sync.ensure()) {
         impl_->resident_c = false;
         return false;
@@ -1039,7 +1042,12 @@ bool GrmInt8GpuSession::begin_tile(size_t c_i32_elems, int decode_rows, int max_
     if (impl_->sync.stream_a) cudaStreamSynchronize(impl_->sync.stream_a);
     if (impl_->sync.stream_b) cudaStreamSynchronize(impl_->sync.stream_b);
     impl_->i32_tile_dev.reset();
-    const size_t km_elems = static_cast<size_t>(decode_rows) * max_ldK;
+    if (impl_->c_dev.size() > c_i32_elems &&
+        (impl_->c_dev.size() - c_i32_elems) > (c_i32_elems / 4ULL)) {
+        impl_->c_dev.reset();
+    }
+    const int km_rows = round_up_i(decode_rows, 16);
+    const size_t km_elems = static_cast<size_t>(km_rows) * max_ldK;
     const size_t need_bytes = c_i32_elems * sizeof(int32_t) + 2ULL * km_elems;
     if (need_bytes > usable_vram_bytes() ||
         !impl_->c_dev.try_allocate(c_i32_elems) ||
@@ -1050,6 +1058,19 @@ bool GrmInt8GpuSession::begin_tile(size_t c_i32_elems, int decode_rows, int max_
         impl_->kmajor_dev[1].reset();
         impl_->resident_c = false;
         return false;
+    }
+    if (km_rows > decode_rows) {
+        const size_t tail_off = static_cast<size_t>(decode_rows) * max_ldK;
+        const size_t tail_bytes = (km_elems - tail_off) * sizeof(int8_t);
+        if (!cuda_ok(cudaMemsetAsync(impl_->kmajor_dev[0].data() + tail_off, 0, tail_bytes, impl_->sync.stream_b)) ||
+            !cuda_ok(cudaMemsetAsync(impl_->kmajor_dev[1].data() + tail_off, 0, tail_bytes, impl_->sync.stream_b)) ||
+            !cuda_ok(cudaStreamSynchronize(impl_->sync.stream_b))) {
+            impl_->c_dev.reset();
+            impl_->kmajor_dev[0].reset();
+            impl_->kmajor_dev[1].reset();
+            impl_->resident_c = false;
+            return false;
+        }
     }
     impl_->resident_c = true;
     impl_->h2d_inflight[0] = impl_->h2d_inflight[1] = false;
@@ -1083,6 +1104,10 @@ bool GrmInt8GpuSession::ensure_block_mode(size_t max_tile_elems, size_t max_kmaj
 
 bool GrmInt8GpuSession::has_resident_c() const noexcept { return impl_ && impl_->resident_c; }
 
+std::string GrmInt8GpuSession::last_error() const {
+    return impl_ ? impl_->last_err : std::string{};
+}
+
 bool GrmInt8GpuSession::wait_next_host_slot() noexcept {
     if (!has_resident_c()) return true;
     const int slot = impl_->cur_slot;
@@ -1099,30 +1124,49 @@ bool GrmInt8GpuSession::accumulate_block_i32(
     const std::vector<size_t>& strip_elem_offsets, const std::vector<int>& strip_lds,
     bool async_host_return)
 {
+    if (impl_) impl_->last_err.clear();
+    auto set_err = [&](const char* stage, int s_idx, int r, int c, int kp16, int ld) noexcept {
+        if (!impl_) return false;
+        const cudaError_t cerr = cudaGetLastError();
+        size_t free_b = 0, total_b = 0;
+        (void)cudaMemGetInfo(&free_b, &total_b);
+        clear_cuda_sticky_error();
+        impl_->last_err = std::format(
+            "{} (strip={}, rows={}, cols={}, K_pad16={}, s_ld={}, free_vram_mib={}, cuda={})",
+            stage, s_idx, r, c, kp16, ld, free_b >> 20, cuda_err_str(cerr));
+        return false;
+    };
+
     if (!has_resident_c() || K <= 0 || decode_rows <= 0 || tile_rows <= 0 ||
         strip_rows <= 0 || tile_rs < 0 || !kmajor_base ||
         strip_elem_offsets.size() != strip_lds.size() ||
         static_cast<size_t>(tile_rs + tile_rows) > static_cast<size_t>(decode_rows)) {
-        return false;
+        return set_err("invalid arguments", -1, tile_rows, decode_rows, K, ldK);
     }
     const int K_pad16 = round_up_i(K, 16);
-    if (K_pad16 > ldK) return false;
+    if (K_pad16 > ldK) {
+        return set_err("K_pad16 exceeds ldK", -1, tile_rows, decode_rows, K_pad16, ldK);
+    }
 
     const int slot = impl_->cur_slot;
     auto& sy = impl_->sync;
     if (impl_->h2d_inflight[slot]) {
-        if (!cuda_ok(cudaEventSynchronize(sy.ev_a[slot]))) return false;
+        if (!cuda_ok(cudaEventSynchronize(sy.ev_a[slot]))) {
+            return set_err("wait inflight H2D slot", -1, tile_rows, decode_rows, K_pad16, ldK);
+        }
         impl_->h2d_inflight[slot] = false;
     }
     impl_->cur_slot ^= 1;
     const size_t km_bytes = static_cast<size_t>(decode_rows) * ldK;
-    if (impl_->kmajor_dev[slot].size() < km_bytes) return false;
+    if (impl_->kmajor_dev[slot].size() < km_bytes) {
+        return set_err("kmajor_dev buffer too small", -1, tile_rows, decode_rows, K_pad16, ldK);
+    }
 
     if (!cuda_ok(cudaStreamWaitEvent(sy.stream_b, sy.ev_b[slot], 0)) ||
         !cuda_ok(cudaMemcpyAsync(impl_->kmajor_dev[slot].data(), kmajor_base, km_bytes, cudaMemcpyHostToDevice, sy.stream_b)) ||
         !cuda_ok(cudaEventRecord(sy.ev_a[slot], sy.stream_b)) ||
         !cuda_ok(cudaStreamWaitEvent(sy.stream_a, sy.ev_a[slot], 0))) {
-        return false;
+        return set_err("H2D async copy/event sync", -1, tile_rows, decode_rows, K_pad16, ldK);
     }
 
     const int8_t* const km_dev = impl_->kmajor_dev[slot].data();
@@ -1138,33 +1182,54 @@ bool GrmInt8GpuSession::accumulate_block_i32(
         const int s_ld = strip_lds[static_cast<size_t>(s)];
 
         if (fused_diag) {
-            if (!gemm_strip_tn(is_rowmajor, rows, global_r0 + rows, K_pad16,
+            const int cols = global_r0 + rows;
+            const int rows_p16 = round_up_i(rows, 16);
+            const int cols_p16 = round_up_i(cols, 16);
+            const size_t next_strip_off = (s + 1 < num_strips)
+                ? strip_elem_offsets[static_cast<size_t>(s + 1)]
+                : impl_->c_dev.size();
+            const size_t avail_strip_elems = (next_strip_off > strip_elem_offsets[static_cast<size_t>(s)])
+                ? (next_strip_off - strip_elem_offsets[static_cast<size_t>(s)])
+                : 0ULL;
+            const size_t need_km_elems =
+                static_cast<size_t>(std::max(global_r0 + rows_p16, cols_p16)) * static_cast<size_t>(ldK);
+            const bool fits_c_pad16 = is_rowmajor
+                ? (cols_p16 <= s_ld && static_cast<size_t>(rows_p16) * static_cast<size_t>(s_ld) <= avail_strip_elems)
+                : (rows_p16 <= s_ld && static_cast<size_t>(cols_p16) * static_cast<size_t>(s_ld) <= avail_strip_elems);
+            const bool use_inplace_pad16 =
+                fits_c_pad16 && need_km_elems <= impl_->kmajor_dev[slot].size();
+            const int gemm_rows = use_inplace_pad16 ? rows_p16 : rows;
+            const int gemm_cols = use_inplace_pad16 ? cols_p16 : cols;
+            if (!gemm_strip_tn(is_rowmajor, gemm_rows, gemm_cols, K_pad16,
                                A_strip, km_dev, ldK, beta, strip_dev, s_ld, sy.stream_a)) {
-                return false;
+                return set_err("fused gemm_strip_tn", s, gemm_rows, gemm_cols, K_pad16, s_ld);
             }
         } else {
             if (global_r0 > 0 &&
                 !gemm_strip_tn(is_rowmajor, rows, global_r0, K_pad16,
                                A_strip, km_dev, ldK, beta, strip_dev, s_ld, sy.stream_a)) {
-                return false;
+                return set_err("offdiag gemm_strip_tn", s, rows, global_r0, K_pad16, s_ld);
             }
             const size_t diag_origin = is_rowmajor
                 ? static_cast<size_t>(global_r0)
                 : static_cast<size_t>(global_r0) * s_ld;
             if (!syrk_lower_tn(is_rowmajor, rows, K_pad16, A_strip, ldK, beta,
                                strip_dev + diag_origin, s_ld, diag_block, sy.stream_a)) {
-                return false;
+                return set_err("diag syrk_lower_tn", s, rows, rows, K_pad16, s_ld);
             }
         }
     }
     if (!cuda_ok(cudaEventRecord(sy.ev_b[slot], sy.stream_a))) {
-        return false;
+        return set_err("record ev_b", num_strips - 1, tile_rows, decode_rows, K_pad16, ldK);
     }
     if (async_host_return) {
         impl_->h2d_inflight[slot] = true;
         return true;
     }
-    return cuda_ok(cudaEventSynchronize(sy.ev_a[slot]));
+    if (!cuda_ok(cudaEventSynchronize(sy.ev_a[slot]))) {
+        return set_err("sync ev_a", num_strips - 1, tile_rows, decode_rows, K_pad16, ldK);
+    }
+    return true;
 }
 
 bool GrmInt8GpuSession::upload_block_kmajor(int K, int decode_rows, int ldK, const int8_t* kmajor_base) {
@@ -2571,6 +2636,7 @@ bool GrmInt8GpuSession::begin_tile(size_t, int, int) { return false; }
 bool GrmInt8GpuSession::ensure_block_mode(size_t, size_t, size_t) { return false; }
 bool GrmInt8GpuSession::has_resident_c() const noexcept { return false; }
 bool GrmInt8GpuSession::wait_next_host_slot() noexcept { return true; }
+std::string GrmInt8GpuSession::last_error() const { return {}; }
 bool GrmInt8GpuSession::accumulate_block_i32(int, int, int, const int8_t*, int, int, int, bool, bool, int, int32_t, const std::vector<size_t>&, const std::vector<int>&, bool) { return false; }
 bool GrmInt8GpuSession::upload_block_kmajor(int, int, int, const int8_t*) { return false; }
 bool GrmInt8GpuSession::compute_f64_strip_gemm(int, int, int, int, int, int, int32_t*, int, bool) { return false; }

@@ -153,6 +153,7 @@ public:
     bool ensure_block_mode(size_t max_tile_elems, size_t max_kmajor_elems, size_t max_strip_elems);
     bool has_resident_c() const noexcept;
     bool wait_next_host_slot() noexcept;
+    std::string last_error() const;
 
     bool accumulate_block_i32(
         int K, int decode_rows, int ldK, const int8_t* kmajor_base,

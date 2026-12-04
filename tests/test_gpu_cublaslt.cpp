@@ -31,9 +31,13 @@ void fail_msg(const char* expr, int line) {
 }
 
 #define CHECK_TRUE(cond) do { if (!(cond)) fail_msg(#cond, __LINE__); } while (0)
-#define CHECK_EQ(a, b) do { if ((a) != (b)) { \
-    std::cerr << "FAIL (line " << __LINE__ << "): " << #a << " (" << (a) << ") != " << #b << " (" << (b) << ")\n"; \
-    ++g_failures; } } while (0)
+#define CHECK_EQ(a, b) do { \
+    const auto _chk_a = (a); \
+    const auto _chk_b = (b); \
+    if (_chk_a != _chk_b) { \
+        std::cerr << "FAIL (line " << __LINE__ << "): " << #a << " (" << _chk_a << ") != " << #b << " (" << _chk_b << ")\n"; \
+        ++g_failures; \
+    } } while (0)
 
 // Exact software IEEE 754 binary16 round-to-nearest-even reference
 uint16_t ref_f32_to_fp16_rne(float x) noexcept {
@@ -1233,12 +1237,13 @@ void test_gpu_stage3_tiling_and_panels() {
         const Eigen::MatrixXd QtQ = Q_res.cast<double>().transpose() * Q_res.cast<double>();
         CHECK_TRUE((QtQ - Eigen::MatrixXd::Identity(k, k)).norm() < 5e-4);
 
-        // Non-SPD check: duplicate column -> try_spotrf_and_apply_resident returns 1 (sp_info > 0)
+        // Non-SPD check: exact zero column -> try_spotrf_and_apply_resident returns 1 (sp_info > 0)
+        // (Unlike a duplicate column, an exact zero column yields G(2,2) == 0.0f regardless of FMA rounding order.)
         Eigen::MatrixXf Q_dup(n, k);
         for (int j = 0; j < k; ++j)
             for (int i = 0; i < n; ++i)
                 Q_dup(i, j) = ndist(rng);
-        Q_dup.col(2) = Q_dup.col(0);
+        Q_dup.col(2).setZero();
         CHECK_TRUE(sess.begin(n, k, Q_dup.data(), n));
         CHECK_TRUE(sess.compute_gram_lower(Q_dup.data(), n, G_f.data(), k));
         int sp_dup_info = -1;

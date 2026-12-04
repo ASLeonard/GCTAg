@@ -26,6 +26,11 @@
 #include <type_traits>
 #include <utility>
 #ifdef __linux__
+#include <charconv>
+#include <cstdlib>
+#include <fstream>
+#include <string>
+#include <string_view>
 #include <sys/mman.h>
 #ifndef MAP_ANONYMOUS
 #define MAP_ANONYMOUS MAP_ANON
@@ -379,6 +384,150 @@ private:
     std::size_t size_ = 0;
     std::size_t capacity_ = 0;
 };
+
+// Conservative estimate of remaining usable memory headroom in bytes on Linux
+// (minimum across /proc/meminfo MemAvailable, cgroup v2/v1 limits, and Slurm
+// node/CPU limits minus current VmRSS). Returns 0 if unknown or non-Linux.
+#ifdef __linux__
+namespace gcta_mem_detail {
+
+inline bool parse_uint64_trimmed(std::string_view sv, uint64_t& out) noexcept
+{
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+        sv.remove_suffix(1);
+    }
+    if (sv.empty()) return false;
+    const char* const beg = sv.data();
+    const char* const end = beg + sv.size();
+    uint64_t val = 0;
+    const auto [ptr, ec] = std::from_chars(beg, end, val, 10);
+    if (ec != std::errc{} || ptr != end) return false;
+    out = val;
+    return true;
+}
+
+inline bool read_uint64_file(const std::string& path, uint64_t& out)
+{
+    std::ifstream in(path);
+    if (!in) return false;
+    std::string content;
+    if (!std::getline(in, content)) return false;
+    return parse_uint64_trimmed(content, out);
+}
+
+inline bool read_proc_kb_line(const char* path, std::string_view key, uint64_t& bytes_out)
+{
+    std::ifstream in(path);
+    if (!in) return false;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.size() <= key.size() || std::string_view(line).substr(0, key.size()) != key) continue;
+        std::string_view rest = std::string_view(line).substr(key.size());
+        while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) rest.remove_prefix(1);
+        const char* const beg = rest.data();
+        const char* const end = beg + rest.size();
+        uint64_t kb = 0;
+        const auto [ptr, ec] = std::from_chars(beg, end, kb, 10);
+        if (ec == std::errc{} && ptr != beg) {
+            if (kb > (std::numeric_limits<uint64_t>::max() >> 10)) return false;
+            bytes_out = kb << 10;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+inline bool read_env_uint64(const char* name, uint64_t& val) noexcept
+{
+    const char* const raw = std::getenv(name);
+    if (raw == nullptr) return false;
+    return parse_uint64_trimmed(raw, val);
+}
+
+} // namespace gcta_mem_detail
+#endif
+
+inline uint64_t detect_available_memory_bytes()
+{
+#if defined(__linux__)
+    bool has_bound = false;
+    uint64_t min_avail = std::numeric_limits<uint64_t>::max();
+    auto tighten = [&](uint64_t headroom) noexcept {
+        has_bound = true;
+        min_avail = std::min(min_avail, headroom);
+    };
+
+    if (uint64_t mem_avail = 0;
+        gcta_mem_detail::read_proc_kb_line("/proc/meminfo", "MemAvailable:", mem_avail)) {
+        tighten(mem_avail);
+    }
+
+    bool found_cg_v2 = false;
+    {
+        std::ifstream cg_in("/proc/self/cgroup");
+        std::string line;
+        while (std::getline(cg_in, line)) {
+            if (line.size() < 3 || line[0] != '0' || line[1] != ':' || line[2] != ':') continue;
+            std::string rel = line.substr(3);
+            while (!rel.empty() && (rel.back() == '\r' || rel.back() == '\n')) rel.pop_back();
+            std::string dir = (rel.empty() || rel == "/")
+                ? std::string("/sys/fs/cgroup")
+                : (std::string("/sys/fs/cgroup") + rel);
+            for (;;) {
+                uint64_t max_b = 0;
+                uint64_t cur_b = 0;
+                if (gcta_mem_detail::read_uint64_file(dir + "/memory.max", max_b) &&
+                    gcta_mem_detail::read_uint64_file(dir + "/memory.current", cur_b) &&
+                    max_b > 0) {
+                    found_cg_v2 = true;
+                    tighten(max_b > cur_b ? (max_b - cur_b) : 0ULL);
+                }
+                if (dir == "/sys/fs/cgroup") break;
+                const size_t slash = dir.rfind('/');
+                if (slash == std::string::npos || slash < 13) break;
+                dir.resize(slash);
+            }
+            break;
+        }
+    }
+    if (!found_cg_v2) {
+        uint64_t lim_b = 0;
+        uint64_t cur_b = 0;
+        if (gcta_mem_detail::read_uint64_file("/sys/fs/cgroup/memory/memory.limit_in_bytes", lim_b) &&
+            gcta_mem_detail::read_uint64_file("/sys/fs/cgroup/memory/memory.usage_in_bytes", cur_b) &&
+            lim_b > 0 && lim_b < (1ULL << 60)) {
+            tighten(lim_b > cur_b ? (lim_b - cur_b) : 0ULL);
+        }
+    }
+
+    uint64_t slurm_mib = 0;
+    if (!gcta_mem_detail::read_env_uint64("SLURM_MEM_PER_NODE", slurm_mib)) {
+        uint64_t mem_per_cpu = 0;
+        uint64_t cpus = 0;
+        if (gcta_mem_detail::read_env_uint64("SLURM_MEM_PER_CPU", mem_per_cpu) &&
+            (gcta_mem_detail::read_env_uint64("SLURM_CPUS_ON_NODE", cpus) ||
+             gcta_mem_detail::read_env_uint64("SLURM_CPUS_PER_TASK", cpus)) &&
+            mem_per_cpu > 0 && cpus > 0 &&
+            mem_per_cpu <= (std::numeric_limits<uint64_t>::max() / cpus)) {
+            slurm_mib = mem_per_cpu * cpus;
+        }
+    }
+    if (slurm_mib > 0 && slurm_mib <= (std::numeric_limits<uint64_t>::max() >> 20)) {
+        const uint64_t slurm_bytes = slurm_mib << 20;
+        uint64_t rss_bytes = 0;
+        gcta_mem_detail::read_proc_kb_line("/proc/self/status", "VmRSS:", rss_bytes);
+        tighten(slurm_bytes > rss_bytes ? (slurm_bytes - rss_bytes) : 0ULL);
+    }
+
+    return has_bound ? min_avail : 0ULL;
+#else
+    return 0ULL;
+#endif
+}
 
 // These functions are only for test purpose, don't forget to remove calls
 int getVMemKB();

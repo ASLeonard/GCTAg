@@ -152,12 +152,14 @@ public:
     bool begin_tile(size_t c_i32_elems, int decode_rows, int max_ldK);
     bool ensure_block_mode(size_t max_tile_elems, size_t max_kmajor_elems, size_t max_strip_elems);
     bool has_resident_c() const noexcept;
+    bool wait_next_host_slot() noexcept;
 
     bool accumulate_block_i32(
         int K, int decode_rows, int ldK, const int8_t* kmajor_base,
         int tile_rs, int tile_rows, int strip_rows, bool is_rowmajor,
         bool fused_diag, int diag_block, int32_t beta,
-        const std::vector<size_t>& strip_elem_offsets, const std::vector<int>& strip_lds);
+        const std::vector<size_t>& strip_elem_offsets, const std::vector<int>& strip_lds,
+        bool async_host_return = false);
 
     bool upload_block_kmajor(int K, int decode_rows, int ldK, const int8_t* kmajor_base);
     bool compute_f64_strip_gemm(

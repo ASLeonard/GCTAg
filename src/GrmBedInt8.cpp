@@ -1166,10 +1166,6 @@ public:
             }
         }
 
-        if (tiling_enabled_ && total_bed_bytes_ >= (32ULL << 30)) {
-            reader_->set_drop_read_cache(true);
-        }
-
         planned_i32_slab_elems_ = 0;
         planned_stage_bytes_ = 0;
         staged_flush_enabled_ = false;
@@ -1237,6 +1233,24 @@ public:
             }
         } else {
             LOGGER << "Computing dense GRM..." << std::endl;
+        }
+
+        if (tiling_enabled_ && total_bed_bytes_ >= (32ULL << 30)) {
+            const uint64_t avail_ram = detect_available_memory_bytes();
+            const uint64_t est_work_bytes =
+                static_cast<uint64_t>(planned_i32_slab_elems_) * sizeof(int32_t) +
+                static_cast<uint64_t>(planned_stage_bytes_) +
+                (16ULL << 30);
+            if (avail_ram == 0 || avail_ram < est_work_bytes + total_bed_bytes_) {
+                reader_->set_drop_read_cache(true);
+            } else {
+                reader_->set_drop_read_cache(false);
+                LOGGER.info(0, "Keeping input genotype file ({:.2f} GiB) in OS page cache across GRM tiles "
+                               "(available RAM {:.2f} GiB, working set {:.2f} GiB).",
+                            static_cast<double>(total_bed_bytes_) / static_cast<double>(1ULL << 30),
+                            static_cast<double>(avail_ram) / static_cast<double>(1ULL << 30),
+                            static_cast<double>(est_work_bytes) / static_cast<double>(1ULL << 30));
+            }
         }
 
         UniqueFile sparse_out;
@@ -1337,6 +1351,7 @@ public:
             }
 
             first_accum_ = true;
+            kmajor_slot_ = 0;
             const bool is_first_tile = !skip_global_state_;
 
             if (is_first_tile) {
@@ -1832,6 +1847,9 @@ private:
                 raw_k = std::min(k_by_kmajor, k_by_bed);
             }
             cfg_.n_marker_block = static_cast<int>(std::clamp<uint64_t>((raw_k / 64ULL) * 64ULL, 1024ULL, 12288ULL));
+            if (gcta_gpu::has_int8_imma()) {
+                cfg_.n_marker_block = std::min(cfg_.n_marker_block, 4096);
+            }
         }
 
         if (opts_.fast) {
@@ -1897,8 +1915,19 @@ private:
         }
         const int max_ldK = pad_kmajor_ldk(static_cast<int>(eff_block_cap));
         const size_t kmajor_elems = static_cast<size_t>(max_ldK) * static_cast<size_t>(grm_n_);
-        if (!kmajor_buf_.ensure(kmajor_elems, /*parallel_first_touch=*/true)) {
+        if (!kmajor_bufs_[0].ensure(kmajor_elems, /*parallel_first_touch=*/true)) {
             LOGGER.e(0, "can't allocate enough memory for the transposed int8 genotype buffer.");
+        }
+        if (gcta_gpu::has_int8_imma()) {
+            if (!kmajor_bufs_[1].ensure(kmajor_elems, /*parallel_first_touch=*/true)) {
+                LOGGER.w(0, "Could not allocate second host kmajor buffer for async GPU overlap; continuing single-buffered.");
+            }
+            for (size_t i = 0; i < kmajor_bufs_.size(); ++i) {
+                if (kmajor_bufs_[i].data()) {
+                    kmajor_pins_[i] = std::make_unique<gcta_gpu::ScopedHostPin>(
+                        kmajor_bufs_[i].data(), kmajor_elems * sizeof(int8_t));
+                }
+            }
         }
 
         miss_col_ld_ = ((static_cast<size_t>(keep_ct_) + 63ULL) / 64ULL) * 64ULL;
@@ -1937,6 +1966,10 @@ private:
         f64_slab_.reset();
         N_slab_.reset();
         pgen_unpack_slab_.reset();
+        kmajor_pins_[0].reset();
+        kmajor_pins_[1].reset();
+        kmajor_bufs_[0].reset();
+        kmajor_bufs_[1].reset();
         tile_has_N_ = false;
     }
 
@@ -2244,7 +2277,13 @@ private:
         double S_mu2 = 0.0;
         bool any_missing_full = false;
         double blk_unpack_sec = 0.0;
-        int8_t* const kmajor_base = std::assume_aligned<64>(kmajor_buf_.data());
+        const bool use_async_gpu_slot =
+            grm_is_i32_ && gpu_session_.has_resident_c() && kmajor_bufs_[1].data() != nullptr;
+        const int km_slot = use_async_gpu_slot ? kmajor_slot_ : 0;
+        if (use_async_gpu_slot && !gpu_session_.wait_next_host_slot()) {
+            LOGGER.e(0, "GPU INT8 host-slot wait failed.");
+        }
+        int8_t* const kmajor_base = std::assume_aligned<64>(kmajor_bufs_[static_cast<size_t>(km_slot)].data());
         int ldK = 64;
 
         auto filter_marker = [&](int i, const uint8_t* rec_ptr) {
@@ -2570,8 +2609,12 @@ private:
                         is_rowmajor,
                         cfg_.diag_mode == gcta_cli::GrmDiagMode::Fused,
                         cfg_.diag_block, beta,
-                        cur_strip_offs_, strip_ld_)) {
+                        cur_strip_offs_, strip_ld_,
+                        /*async_host_return=*/use_async_gpu_slot)) {
                     LOGGER.e(0, "GPU INT8 GRM accumulation failed.");
+                }
+                if (use_async_gpu_slot) {
+                    kmajor_slot_ ^= 1;
                 }
             } else {
                 int max_cols = std::max(H, static_cast<int>((2000000000ULL / static_cast<uint64_t>(std::max(1, ldK))) & ~63ULL));
@@ -4019,7 +4062,6 @@ private:
     std::vector<int> strip_ld_;
     std::vector<size_t> cur_strip_offs_;
     size_t cur_i32_elems_ = 0;
-    gcta_gpu::GrmInt8GpuSession gpu_session_;
     std::vector<std::pair<int, int>> N_pairs_;
     bool N_pairs_ready_ = false;
 
@@ -4036,7 +4078,10 @@ private:
     std::vector<double> valid_mu_q_;
     std::vector<double> valid_miss_err_q2_;
     HugeAlignedSlab<uint8_t> pgen_unpack_slab_;
-    HugeAlignedSlab<int8_t> kmajor_buf_;
+    std::array<HugeAlignedSlab<int8_t>, 2> kmajor_bufs_;
+    std::array<std::unique_ptr<gcta_gpu::ScopedHostPin>, 2> kmajor_pins_;
+    int kmajor_slot_ = 0;
+    gcta_gpu::GrmInt8GpuSession gpu_session_;
 
     // Centering + missingness scratch
     std::vector<double> r_raw_;

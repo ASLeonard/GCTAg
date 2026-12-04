@@ -478,34 +478,58 @@ void test_gpu_grm_int8_session() {
                     total_elems += static_cast<size_t>(dim_ld) * (is_rowmajor ? rows : total_cols);
                 }
 
-                gcta_gpu::GrmInt8GpuSession sess;
-                CHECK_TRUE(sess.begin_tile(total_elems, n, ldK));
-                for (int b = 0; b < 3; ++b) {
-                    CHECK_TRUE(sess.accumulate_block_i32(
-                        blocks[b], n, ldK, blk_km[b].data(),
-                        tile_rs, tile_rows, strip_rows,
-                        is_rowmajor, fused_diag, diag_block,
-                        b == 0 ? 0 : 1, strip_offs, strip_lds));
-                }
-                std::vector<int32_t> host_slab(total_elems, 0);
-                CHECK_TRUE(sess.download_c_i32(host_slab.data(), total_elems));
+                for (bool use_async_ping_pong : {false, true}) {
+                    gcta_gpu::GrmInt8GpuSession sess;
+                    CHECK_TRUE(sess.begin_tile(total_elems, n, ldK));
+                    if (use_async_ping_pong) {
+                        std::vector<int8_t> slot_buf[2] = {
+                            std::vector<int8_t>(static_cast<size_t>(n) * ldK, 0),
+                            std::vector<int8_t>(static_cast<size_t>(n) * ldK, 0)
+                        };
+                        gcta_gpu::ScopedHostPin pin0(slot_buf[0].data(), slot_buf[0].size());
+                        gcta_gpu::ScopedHostPin pin1(slot_buf[1].data(), slot_buf[1].size());
+                        for (int b = 0; b < 3; ++b) {
+                            const int s = b & 1;
+                            CHECK_TRUE(sess.wait_next_host_slot());
+                            std::memcpy(slot_buf[s].data(), blk_km[b].data(), slot_buf[s].size());
+                            CHECK_TRUE(sess.accumulate_block_i32(
+                                blocks[b], n, ldK, slot_buf[s].data(),
+                                tile_rs, tile_rows, strip_rows,
+                                is_rowmajor, fused_diag, diag_block,
+                                b == 0 ? 0 : 1, strip_offs, strip_lds,
+                                /*async_host_return=*/true));
+                        }
+                    } else {
+                        for (int b = 0; b < 3; ++b) {
+                            CHECK_TRUE(sess.accumulate_block_i32(
+                                blocks[b], n, ldK, blk_km[b].data(),
+                                tile_rs, tile_rows, strip_rows,
+                                is_rowmajor, fused_diag, diag_block,
+                                b == 0 ? 0 : 1, strip_offs, strip_lds));
+                        }
+                    }
+                    std::vector<int32_t> host_slab(total_elems, 0);
+                    CHECK_TRUE(sess.download_c_i32(host_slab.data(), total_elems));
 
-                int s_idx = 0;
-                for (int r0 = 0; r0 < tile_rows; r0 += strip_rows, ++s_idx) {
-                    const int rows = std::min(strip_rows, tile_rows - r0);
-                    const int global_r0 = tile_rs + r0;
-                    const int32_t* strip = host_slab.data() + strip_offs[static_cast<size_t>(s_idx)];
-                    const int s_ld = strip_lds[static_cast<size_t>(s_idx)];
-                    for (int lr = 0; lr < rows; ++lr) {
-                        const int gi = global_r0 + lr;
-                        for (int gj = 0; gj <= gi; ++gj) {
-                            const int32_t got = is_rowmajor
-                                ? strip[static_cast<size_t>(lr) * s_ld + gj]
-                                : strip[lr + static_cast<size_t>(gj) * s_ld];
-                            CHECK_EQ(got, ref_c[static_cast<size_t>(gi) * n + gj]);
+                    int s_idx = 0;
+                    for (int r0 = 0; r0 < tile_rows; r0 += strip_rows, ++s_idx) {
+                        const int rows = std::min(strip_rows, tile_rows - r0);
+                        const int global_r0 = tile_rs + r0;
+                        const int32_t* strip = host_slab.data() + strip_offs[static_cast<size_t>(s_idx)];
+                        const int s_ld = strip_lds[static_cast<size_t>(s_idx)];
+                        for (int lr = 0; lr < rows; ++lr) {
+                            const int gi = global_r0 + lr;
+                            for (int gj = 0; gj <= gi; ++gj) {
+                                const int32_t got = is_rowmajor
+                                    ? strip[static_cast<size_t>(lr) * s_ld + gj]
+                                    : strip[lr + static_cast<size_t>(gj) * s_ld];
+                                CHECK_EQ(got, ref_c[static_cast<size_t>(gi) * n + gj]);
+                            }
                         }
                     }
                 }
+                gcta_gpu::GrmInt8GpuSession sess;
+                CHECK_TRUE(sess.begin_tile(total_elems, n, ldK));
 
                 // f64 fallback per-block upload + strip gemm + diag syrk on block 0
                 const int f64_ldc = is_rowmajor ? ((f64_cols + 15) / 16 * 16) : ((f64_rows + 15) / 16 * 16);

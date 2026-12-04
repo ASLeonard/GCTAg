@@ -39,6 +39,8 @@ DEFAULT_885K_BFILE="/cluster/work/pausch/alex/GCTAg/PETASCALE/data/FLECKVIEH.HD"
 DEFAULT_PHENO="/cluster/work/pausch/alex/GCTAg/MANUSCRIPT_RESULTS/bench_BTA5_n75000_m600000/SCS_pure.pheno"
 DEFAULT_885K_PHENO="/cluster/work/pausch/alex/GCTAg/PETASCALE/data/sim_h2_0.40.pheno"
 
+PFILE="${PFILE:-}"
+USE_PFILE="${USE_PFILE:-0}"
 DATASET="${DATASET:-75k}"
 MODE="${MODE:-ab}"                 # ab | gpu | cpu
 STAGES="${STAGES:-1,2,3,4}"        # comma-separated subset of 1,2,3,4
@@ -75,7 +77,9 @@ Usage: bench_euler_gpu.sh [OPTIONS]
 4-stage Euler GPU benchmark (Stage 1: grm make, Stage 2: pca, Stage 3: reml, Stage 4: mlma).
 
 Options:
-  --dataset <75k|150k|885k|syn>  Dataset preset (default: 75k; override paths via BFILE/PHENO)
+  --dataset <75k|150k|885k|syn>  Dataset preset (default: 75k; override paths via BFILE/PFILE/PHENO)
+  --pfile <PREFIX>          Use PLINK2 fileset (<PREFIX>.pgen/.pvar/.psam) instead of --bfile
+  --use-pfile               Use .pgen/.pvar/.psam companion files at the resolved dataset path
   --gpu-only                Run only GPU commands (skip --no-gpu baseline & A/B parity)
   --cpu-only                Run only --no-gpu CPU commands
   --stages <1,2,3,4|1,2,34> Comma-separated stages: 3+4 split or 34/inline fused REML+MLMA (default: 1,2,3,4)
@@ -89,6 +93,7 @@ Options:
 Environment overrides:
   BIN_PATH                  GCTAg binary (default: .../binaries_GPU/GCTAg_83659d1)
   BFILE                     PLINK1 prefix without .bed (or with .bed, stripped automatically)
+  PFILE / USE_PFILE         PLINK2 prefix without .pgen (or 1 to use .pgen/.pvar/.psam at dataset path)
   PHENO                     Phenotype file (default: .../bench_BTA5_n75000_m600000/SCS_pure.pheno)
   PREBUILT_GRM              Existing .grm.f16 prefix when --stages omits 1
   QCOVAR                    Explicit --qcovar file when Stage 2 is omitted
@@ -115,6 +120,19 @@ while [[ $# -gt 0 ]]; do
             ;;
         --dataset=*)
             DATASET="${1#*=}"
+            shift
+            ;;
+        --pfile)
+            [[ $# -ge 2 ]] || { echo "ERROR: --pfile requires an argument." >&2; exit 2; }
+            PFILE="$2"
+            shift 2
+            ;;
+        --pfile=*)
+            PFILE="${1#*=}"
+            shift
+            ;;
+        --use-pfile)
+            USE_PFILE=1
             shift
             ;;
         --gpu-only)
@@ -177,7 +195,7 @@ esac
 case "${DATASET}" in
     75k|150k|885k|syn) ;;
     *)
-        if [[ -z "${BFILE:-}" ]]; then
+        if [[ -z "${BFILE:-}" && -z "${PFILE:-}" ]]; then
             echo "ERROR: Invalid DATASET='${DATASET}' (expected 75k|150k|885k|syn)." >&2
             exit 2
         fi
@@ -249,7 +267,10 @@ if [[ -z "${WORK_DIR}" ]]; then
     fi
 fi
 
-if [[ -n "${BFILE:-}" ]]; then
+if [[ -n "${PFILE:-}" && -z "${BFILE:-}" ]]; then
+    PFILE="${PFILE%.pgen}"
+    PHENO="${PHENO:-${DEFAULT_PHENO}}"
+elif [[ -n "${BFILE:-}" ]]; then
     BFILE="${BFILE%.bed}"
     PHENO="${PHENO:-${DEFAULT_PHENO}}"
 elif [[ "${DATASET}" == "75k" ]]; then
@@ -265,6 +286,19 @@ else
     BFILE="${WORK_DIR}/syn_data"
     PHENO="${PHENO:-${WORK_DIR}/syn_data.pheno}"
     [[ "${WB_K}" == "20000" ]] && WB_K="MP"
+fi
+
+if [[ "${USE_PFILE}" -eq 1 && -z "${PFILE:-}" ]]; then
+    PFILE="${BFILE}"
+fi
+
+if [[ -n "${PFILE:-}" ]]; then
+    PFILE="${PFILE%.pgen}"
+    GENO_FLAGS=(--pfile "${PFILE}")
+    GENO_DESC="pfile=${PFILE}"
+else
+    GENO_FLAGS=(--bfile "${BFILE}")
+    GENO_DESC="bfile=${BFILE}"
 fi
 
 if [[ -z "${GRM_TILE_BUDGET}" ]]; then
@@ -287,7 +321,11 @@ fi
 
 if [[ -z "${MLMA_STREAM_BUDGET}" ]]; then
     if [[ "${DATASET}" == "885k" ]]; then
-        MLMA_STREAM_BUDGET=8
+        if [[ -n "${PFILE:-}" ]]; then
+            MLMA_STREAM_BUDGET=16
+        else
+            MLMA_STREAM_BUDGET=8
+        fi
     else
         MLMA_STREAM_BUDGET=2
     fi
@@ -305,7 +343,7 @@ mkdir -p "${OUT_DIR}" "${WORK_DIR}"
 
 echo "=== Euler GPU Benchmark Config ==="
 echo "Host       : $(hostname 2>/dev/null || echo unknown)"
-echo "Dataset    : ${DATASET} (bfile=${BFILE}, pheno=${PHENO})"
+echo "Dataset    : ${DATASET} (${GENO_DESC}, pheno=${PHENO})"
 echo "Mode/Stages: mode=${MODE}, stages=${STAGES}, threads=${THREADS}, pca_k=${PCA_K}, wb_k=${WB_K}, grm_tile_gb=${GRM_TILE_BUDGET}, grm_chunked_gb=${GRM_CHUNKED_BUDGET}, mlma_stream_gb=${MLMA_STREAM_BUDGET}"
 echo "Binary     : ${BIN_PATH} (skip_build=${SKIP_BUILD})"
 echo "Work/Out   : work=${WORK_DIR} | out=${OUT_DIR}"
@@ -506,9 +544,15 @@ with open(prefix + ".fam", "w") as ffam, open(prefix + ".pheno", "w") as fph:
         fph.write(f"F{i+1}\tI{i+1}\t{y:.6f}\n")
 PY
 elif [[ "${DRY_RUN}" -eq 0 ]]; then
-    for ext in bed bim fam; do
-        [[ -f "${BFILE}.${ext}" ]] || { echo "ERROR: Missing input file: ${BFILE}.${ext}" >&2; exit 1; }
-    done
+    if [[ -n "${PFILE:-}" ]]; then
+        for ext in pgen pvar psam; do
+            [[ -f "${PFILE}.${ext}" ]] || { echo "ERROR: Missing input file: ${PFILE}.${ext}" >&2; exit 1; }
+        done
+    else
+        for ext in bed bim fam; do
+            [[ -f "${BFILE}.${ext}" ]] || { echo "ERROR: Missing input file: ${BFILE}.${ext}" >&2; exit 1; }
+        done
+    fi
     [[ -f "${PHENO}" ]] || { echo "ERROR: Missing phenotype file: ${PHENO}" >&2; exit 1; }
 fi
 
@@ -604,7 +648,7 @@ if [[ "${RUN_S1}" -eq 1 ]]; then
     echo "=== Stage 1: GRM make (--fast --grm-fp16) ==="
     for v in "${VARIANTS[@]}"; do
         set_stage_flags "${v}"
-        s1_args=("${vflags[@]}" grm make --bfile "${BFILE}" --fast --grm-profile --out "$(grm_prefix_for "${v}")")
+        s1_args=("${vflags[@]}" grm make "${GENO_FLAGS[@]}" --fast --grm-profile --out "$(grm_prefix_for "${v}")")
         if [[ "${GRM_TILE_BUDGET}" != "0" ]]; then
             s1_args+=(--GRM-tile-budget "${GRM_TILE_BUDGET}")
         fi
@@ -639,7 +683,7 @@ if [[ "${RUN_S3}" -eq 1 ]]; then
     for v in "${VARIANTS[@]}"; do
         set_stage_flags "${v}"
         reml_out="${WORK_DIR}/reml_${v}"
-        s3_args=(reml --bfile "${BFILE}" --grm "$(grm_prefix_for "${v}")" "${GRM_IO_FLAGS[@]}"
+        s3_args=(reml "${GENO_FLAGS[@]}" --grm "$(grm_prefix_for "${v}")" "${GRM_IO_FLAGS[@]}"
             --pheno "${PHENO}" --fast --woodbury-basis "${WB_K}"
             --seed "${SEED}" --reml-profile --out "${reml_out}")
         if [[ "${USE_QCOVAR}" -eq 1 ]]; then
@@ -657,7 +701,7 @@ if [[ "${RUN_S4}" -eq 1 ]]; then
     for v in "${VARIANTS[@]}"; do
         set_stage_flags "${v}"
         mlma_out="${WORK_DIR}/mlma_${v}"
-        s4_args=(mlma --bfile "${BFILE}" --load-reml "${WORK_DIR}/reml_${v}.reml"
+        s4_args=(mlma "${GENO_FLAGS[@]}" --load-reml "${WORK_DIR}/reml_${v}.reml"
             --pheno "${PHENO}" --stream-budget "${MLMA_STREAM_BUDGET}"
             --fast --mlma-profile --out "${mlma_out}")
         if [[ "${USE_QCOVAR}" -eq 1 ]]; then
@@ -674,7 +718,7 @@ if [[ "${RUN_S34}" -eq 1 ]]; then
     for v in "${VARIANTS[@]}"; do
         set_stage_flags "${v}"
         mlma_out="${WORK_DIR}/mlma_${v}"
-        s34_args=(mlma --bfile "${BFILE}" --grm "$(grm_prefix_for "${v}")" "${GRM_IO_FLAGS[@]}"
+        s34_args=(mlma "${GENO_FLAGS[@]}" --grm "$(grm_prefix_for "${v}")" "${GRM_IO_FLAGS[@]}"
             --pheno "${PHENO}" --stream-budget "${MLMA_STREAM_BUDGET}"
             --fast --woodbury-basis "${WB_K}" --seed "${SEED}"
             --reml-profile --mlma-profile --out "${mlma_out}")

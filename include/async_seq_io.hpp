@@ -620,9 +620,9 @@ private:
                     const int env_rt = std::atoi(rt_env);
                     direct_threads_ = (env_rt > 0)
                         ? std::clamp(env_rt, 1, 32)
-                        : std::clamp(hw_threads / 12, 1, 16);
+                        : auto_direct_io_threads(hw_threads);
                 } else {
-                    direct_threads_ = std::clamp(hw_threads / 12, 1, 16);
+                    direct_threads_ = auto_direct_io_threads(hw_threads);
                 }
                 int dflags = O_RDONLY | O_DIRECT;
 #ifdef O_CLOEXEC

@@ -17,6 +17,8 @@
 #ifndef GCTA2_MEM_HPP
 #define GCTA2_MEM_HPP
 
+#include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -384,6 +386,28 @@ private:
     std::size_t size_ = 0;
     std::size_t capacity_ = 0;
 };
+
+inline std::atomic<bool>& gcta_gpu_io_offload_flag() noexcept {
+    static std::atomic<bool> active{false};
+    return active;
+}
+
+inline void set_gpu_io_offload_active(bool v) noexcept {
+    gcta_gpu_io_offload_flag().store(v, std::memory_order_relaxed);
+}
+
+inline bool is_gpu_io_offload_active() noexcept {
+    return gcta_gpu_io_offload_flag().load(std::memory_order_relaxed);
+}
+
+// CPU-only runs keep conservative reader concurrency (hw/12 -> 2 threads on 24 cores,
+// 16 on 192 cores); active GPU runs scale readers up to 2/3 of cores (16 on 24 cores).
+inline int auto_direct_io_threads(int hw_threads) noexcept {
+    const int hw = std::max(1, hw_threads);
+    return is_gpu_io_offload_active()
+        ? std::clamp((hw * 2) / 3, 1, 16)
+        : std::clamp(hw / 12, 1, 16);
+}
 
 // Conservative estimate of remaining usable memory headroom in bytes on Linux
 // (minimum across /proc/meminfo MemAvailable, cgroup v2/v1 limits, and Slurm

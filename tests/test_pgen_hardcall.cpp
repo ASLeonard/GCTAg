@@ -641,7 +641,80 @@ void test_posix_span_io(const std::string& tmpdir) {
     }
     CHECK(all_scatter_ok, ">kMaxIov scatter read_spans content mismatch");
 
-    // 3) Read past EOF throws std::runtime_error
+    // 3) Multi-threaded chunked parallel pread + scatter_slice (20 MiB + 123 B non-4096-aligned EOF)
+    {
+        const std::string big_path = tmpdir + "/span_io_parallel_test.bin";
+        const std::size_t big_len = 20u * (1u << 20) + 123u;
+        std::vector<uint8_t> big_ref(big_len);
+        for (std::size_t i = 0; i < big_len; ++i) {
+            big_ref[i] = static_cast<uint8_t>((i * 2654435761ULL) ^ (i >> 7u) ^ (i >> 17u));
+        }
+        write_bytes_to_file(big_path, big_ref.data(), big_ref.size());
+        gcta_io::PosixUniqueFd big_fd = gcta_io::open_posix_readonly_throwing(big_path);
+
+        // 3a) Contiguous read from unaligned .bed-style offset 3 to non-4096-aligned EOF
+        std::vector<uint8_t> big_dst_par(big_len - 3u, 0u);
+        std::vector<uint8_t> big_dst_seq(big_len - 3u, 0u);
+        std::vector<gcta_io::FileByteSpan> par_spans = {{3ULL, big_len - 3u, big_dst_par.data()}};
+        std::vector<gcta_io::FileByteSpan> seq_spans = {{3ULL, big_len - 3u, big_dst_seq.data()}};
+
+        gcta_io::SpanBatchCoalescer par_coalescer;
+        par_coalescer.read_spans_parallel_for_test(big_fd.get(), big_path, par_spans, 1);
+        CHECK(std::memcmp(big_dst_par.data(), big_ref.data() + 3u, big_len - 3u) == 0,
+              "parallel contiguous 20MiB+123B unaligned pread content (1 thread > 8 MiB)");
+        std::fill(big_dst_par.begin(), big_dst_par.end(), 0u);
+        par_coalescer.read_spans_parallel_for_test(big_fd.get(), big_path, par_spans, 2);
+        coalescer.read_spans(big_fd.get(), big_path, seq_spans);
+        CHECK(std::memcmp(big_dst_par.data(), big_ref.data() + 3u, big_len - 3u) == 0,
+              "parallel contiguous 20MiB+123B unaligned pread content (2 threads)");
+        CHECK(std::memcmp(big_dst_seq.data(), big_ref.data() + 3u, big_len - 3u) == 0,
+              "sequential contiguous 20MiB+123B unaligned read_spans content");
+
+        // 3b) Multi-iov gap-bridged scatter across 8 MiB chunk boundaries, growing pool 2 -> 4 threads
+        constexpr std::size_t kRecLen = 37500u;
+        constexpr std::size_t kGapLen = 19000u;
+        constexpr std::size_t kStride = kRecLen + kGapLen;
+        const std::size_t n_recs = (big_len - 3u) / kStride;
+        std::vector<uint8_t> gap_dst(n_recs * kRecLen, 0u);
+        std::vector<gcta_io::FileByteSpan> gap_spans;
+        gap_spans.reserve(n_recs);
+        for (std::size_t r = 0; r < n_recs; ++r) {
+            gap_spans.push_back({3ULL + r * kStride, kRecLen, gap_dst.data() + r * kRecLen});
+        }
+        par_coalescer.read_spans_parallel_for_test(big_fd.get(), big_path, gap_spans, 4, 65536ULL);
+        bool gap_ok = true;
+        for (std::size_t r = 0; r < n_recs; ++r) {
+            if (std::memcmp(gap_dst.data() + r * kRecLen, big_ref.data() + 3u + r * kStride, kRecLen) != 0) {
+                gap_ok = false;
+                break;
+            }
+        }
+        CHECK(gap_ok, "parallel scatter_slice across 8 MiB chunks & discard gaps (4 threads)");
+
+        // 3c) Verify repeated parallel contiguous call after pool growth from 2 -> 4 threads
+        std::fill(big_dst_par.begin(), big_dst_par.end(), 0u);
+        par_coalescer.read_spans_parallel_for_test(big_fd.get(), big_path, par_spans, 4);
+        CHECK(std::memcmp(big_dst_par.data(), big_ref.data() + 3u, big_len - 3u) == 0,
+              "parallel contiguous pread after pool growth to 4 threads");
+
+        // 3d) Verify CPU-only vs GPU-active default_direct_read_threads() scaling
+        if (std::getenv("GCTA_IO_READ_THREADS") == nullptr) {
+            set_gpu_io_offload_active(false);
+            const int cpu_rt = gcta_io::detail::default_direct_read_threads();
+            set_gpu_io_offload_active(true);
+            const int gpu_rt = gcta_io::detail::default_direct_read_threads();
+            set_gpu_io_offload_active(false);
+            CHECK(cpu_rt >= 1 && gpu_rt >= cpu_rt, "GPU offload reader thread scaling >= CPU default");
+            CHECK(auto_direct_io_threads(24) == 2, "24-core CPU default uses 2 reader threads");
+            set_gpu_io_offload_active(true);
+            CHECK(auto_direct_io_threads(24) == 16, "24-core GPU default uses 16 reader threads");
+            CHECK(auto_direct_io_threads(192) == 16, "192-core GPU default caps at 16 reader threads");
+            set_gpu_io_offload_active(false);
+            CHECK(auto_direct_io_threads(192) == 16, "192-core CPU default uses 16 reader threads");
+        }
+    }
+
+    // 4) Read past EOF throws std::runtime_error
     uint8_t tmp[16];
     CHECK_THROWS(gcta_io::pread_full_throwing(fd.get(), tmp, 16u, file_len - 8u, path),
                  "pread_full_throwing past EOF");

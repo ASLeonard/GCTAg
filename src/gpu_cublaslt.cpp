@@ -774,6 +774,7 @@ void init(const GpuInitOptions& opts) {
     c.info.name = prop.name;
 
     detail::g_gpu_active = true;
+    set_gpu_io_offload_active(true);
     detail::g_gpu_int8_imma = c.info.int8_imma;
     detail::g_gpu_fp16_hmma = c.info.fp16_hmma;
     detail::g_gpu_fast_fp64 = c.info.fast_fp64;
@@ -783,6 +784,7 @@ void init(const GpuInitOptions& opts) {
 void shutdown() noexcept {
     GpuContext& c = ctx();
     detail::g_gpu_active = false;
+    set_gpu_io_offload_active(false);
     detail::g_gpu_int8_imma = false;
     detail::g_gpu_fp16_hmma = false;
     detail::g_gpu_fast_fp64 = false;

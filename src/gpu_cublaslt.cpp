@@ -2753,7 +2753,7 @@ void bench_int8_heuristics() {
             }
             const double speedup = (r0_tops > 0.0) ? (best_tops / r0_tops) : 1.0;
             std::cout << std::format(
-                "  {:<20s} ws={:3zu}MiB returned={:2d}: r0={:6.1f} TOPS, best[{}]={:6.1f} TOPS (ws={:5.1f}MiB, {:.2f}x)\n",
+                "  {:<20s} ws={:3}MiB returned={:2d}: r0={:6.1f} TOPS, best[{}]={:6.1f} TOPS (ws={:5.1f}MiB, {:.2f}x)\n",
                 sp.label, eff_cap >> 20, returned, r0_tops, best_idx, best_tops,
                 static_cast<double>(best_ws) / (1024.0 * 1024.0), speedup);
         }

@@ -269,6 +269,8 @@ bool rotate_basis_f32_host(
     float* Q, int ldQ, const float* Z, int ldZ,
     int* completed_rows = nullptr);
 
+void bench_int8_heuristics();
+
 }  // namespace gcta_gpu
 
 #endif  // GCTA_GPU_CUBLASLT_HPP

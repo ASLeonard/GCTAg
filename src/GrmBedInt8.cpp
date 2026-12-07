@@ -1804,7 +1804,8 @@ private:
         const bool tight_mem_budget = is_tight_mem_budget();
         if (opts_.strip_rows.has_value()) {
             cfg_.strip_rows = *opts_.strip_rows;
-        } else if (!tight_mem_budget && grm_n_ >= 98304 && omp_get_max_threads() >= 64) {
+        } else if (!tight_mem_budget && grm_n_ >= 98304 &&
+                   (omp_get_max_threads() >= 64 || gcta_gpu::has_int8_imma())) {
             cfg_.strip_rows = 8192;
         } else {
             cfg_.strip_rows = 4096;
@@ -1849,7 +1850,21 @@ private:
             }
             cfg_.n_marker_block = static_cast<int>(std::clamp<uint64_t>((raw_k / 64ULL) * 64ULL, 1024ULL, 12288ULL));
             if (gcta_gpu::has_int8_imma()) {
-                cfg_.n_marker_block = std::min(cfg_.n_marker_block, 4096);
+                const double est_c_vram_d = (tile_budget_bytes_ > 0.0)
+                    ? std::min(dense_i32_bytes, tile_budget_bytes_ * 0.67)
+                    : dense_i32_bytes;
+                const uint64_t usable_vram = gcta_gpu::usable_vram_bytes();
+                const uint64_t est_c_vram = static_cast<uint64_t>(std::max(0.0, est_c_vram_d));
+                if (!tight_mem_budget && usable_vram > est_c_vram + (8ULL << 30)) {
+                    const uint64_t free_vram = usable_vram - est_c_vram;
+                    const uint64_t gpu_km_budget = std::min<uint64_t>(8ULL << 30, free_vram / 4ULL);
+                    const uint64_t max_k_vram =
+                        gpu_km_budget / std::max<uint64_t>(1ULL, 2ULL * static_cast<uint64_t>(grm_n_));
+                    cfg_.n_marker_block = static_cast<int>(
+                        std::clamp<uint64_t>((max_k_vram / 64ULL) * 64ULL, 1024ULL, 16384ULL));
+                } else {
+                    cfg_.n_marker_block = std::min(cfg_.n_marker_block, 4096);
+                }
             }
         }
 
@@ -2273,6 +2288,18 @@ private:
     }
 
     void process_block(const HardcallBlock& blk) {
+        const bool use_async_gpu_slot =
+            grm_is_i32_ && gpu_session_.has_resident_c() && kmajor_bufs_[1].data() != nullptr;
+        const int km_slot = use_async_gpu_slot ? kmajor_slot_ : 0;
+        if (use_async_gpu_slot) {
+            const auto t_gw0 = cfg_.profile ? Clock::now() : Clock::time_point{};
+            if (!gpu_session_.wait_next_host_slot()) {
+                LOGGER.e(0, "GPU INT8 host-slot wait failed.");
+            }
+            if (cfg_.profile) {
+                prof_.gemm_sec += std::chrono::duration<double>(Clock::now() - t_gw0).count();
+            }
+        }
         const auto t_cd0 = Clock::now();
         const int num_marker = static_cast<int>(blk.num_markers);
         uint8_t* const unpack_base = is_pgen_ ? pgen_unpack_slab_.data() : nullptr;
@@ -2288,12 +2315,6 @@ private:
         double S_mu2 = 0.0;
         bool any_missing_full = false;
         double blk_unpack_sec = 0.0;
-        const bool use_async_gpu_slot =
-            grm_is_i32_ && gpu_session_.has_resident_c() && kmajor_bufs_[1].data() != nullptr;
-        const int km_slot = use_async_gpu_slot ? kmajor_slot_ : 0;
-        if (use_async_gpu_slot && !gpu_session_.wait_next_host_slot()) {
-            LOGGER.e(0, "GPU INT8 host-slot wait failed.");
-        }
         int8_t* const kmajor_base = std::assume_aligned<64>(kmajor_bufs_[static_cast<size_t>(km_slot)].data());
         int ldK = 64;
 

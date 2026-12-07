@@ -1558,11 +1558,13 @@ void test_stage4_kn_handoff_and_expand_eigh() {
 
 int main(int argc, char** argv) {
     bool require_gpu = false;
+    bool run_bench_int8 = false;
     if (const char* env = std::getenv("GCTA_TEST_REQUIRE_GPU")) {
         require_gpu = (std::string_view(env) == "1" || std::string_view(env) == "true" || std::string_view(env) == "ON");
     }
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--require-gpu") require_gpu = true;
+        if (std::string_view(argv[i]) == "--bench-int8") run_bench_int8 = true;
     }
 
     test_fp16_conversion();
@@ -1581,8 +1583,14 @@ int main(int argc, char** argv) {
         test_gpu_symm_tile_executor();
         test_gpu_stage3_tiling_and_panels();
         test_stage4_kn_handoff_and_expand_eigh();
+        if (run_bench_int8) {
+            gcta_gpu::bench_int8_heuristics();
+        }
     } else {
         std::cout << "[SKIP] GPU kernel tests skipped (no active CUDA device in this build/host)\n";
+        if (run_bench_int8) {
+            gcta_gpu::bench_int8_heuristics();
+        }
         if (require_gpu) {
             std::cerr << "FAIL: --require-gpu set, but no active CUDA GPU was initialized.\n";
             ++g_failures;

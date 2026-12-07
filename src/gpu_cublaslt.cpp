@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <iostream>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -2617,6 +2618,156 @@ bool gemm_f32_colmajor_host(
     return true;
 }
 
+void bench_int8_heuristics() {
+    GpuContext& c = ctx();
+    if (!c.info.active || !c.info.int8_imma || !c.lt_handle) {
+        std::cout << "[SKIP] bench_int8_heuristics: GPU INT8 IMMA is not active.\n";
+        return;
+    }
+
+    struct ShapeSpec {
+        const char* label;
+        int M;
+        int N;
+        int K;
+    };
+    const ShapeSpec shapes[] = {
+        {"Stage1_H4096_K4096",  75008,  4096,   4096},
+        {"Stage1_H4096_K16384", 75008,  4096,  16384},
+        {"Stage1_H8192_K8192",  75008,  8192,   8192},
+        {"Stage1_H8192_K16384", 75008,  8192,  16384},
+        {"Stage4_B17408",        6672, 17408, 150000},
+        {"Stage4_B34816",        6672, 34816, 150000},
+    };
+    const size_t ws_caps[] = {32ULL << 20, 128ULL << 20};
+
+    DeviceBuffer<uint8_t> ws_dev;
+    if (!ws_dev.try_allocate(128ULL << 20)) {
+        std::cout << "[WARN] bench_int8_heuristics: failed to allocate 128 MiB workspace.\n";
+    }
+    DeviceBuffer<int8_t> a_dev, b_dev;
+    DeviceBuffer<int32_t> c_dev;
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    if (!cuda_ok(cudaEventCreate(&ev0)) || !cuda_ok(cudaEventCreate(&ev1))) {
+        if (ev0) cudaEventDestroy(ev0);
+        if (ev1) cudaEventDestroy(ev1);
+        std::cout << "[FAIL] bench_int8_heuristics: cudaEventCreate failed.\n";
+        return;
+    }
+    cudaStream_t s = c.default_stream;
+
+    std::cout << "=== INT8 cuBLASLt Heuristic Benchmark (" << c.info.name << ") ===\n";
+    for (const auto& sp : shapes) {
+        const size_t need_a = static_cast<size_t>(sp.K) * sp.M;
+        const size_t need_b = static_cast<size_t>(sp.K) * sp.N;
+        const size_t need_c = static_cast<size_t>(sp.M) * sp.N;
+        if (need_a + need_b + need_c * sizeof(int32_t) > current_avail_vram_bytes() ||
+            !a_dev.try_allocate(need_a) || !b_dev.try_allocate(need_b) || !c_dev.try_allocate(need_c)) {
+            std::cout << "  " << sp.label << ": skipped (insufficient VRAM)\n";
+            continue;
+        }
+        cudaMemsetAsync(a_dev.data(), 0, need_a, s);
+        cudaMemsetAsync(b_dev.data(), 0, need_b, s);
+        cudaMemsetAsync(c_dev.data(), 0, need_c * sizeof(int32_t), s);
+        cudaStreamSynchronize(s);
+
+        cublasLtMatmulDesc_t op_desc = nullptr;
+        cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+        const cublasOperation_t op_a = CUBLAS_OP_T;
+        const cublasOperation_t op_b = CUBLAS_OP_N;
+        if (cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32I, CUDA_R_32I) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a)) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b)) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&la, CUDA_R_8I, sp.K, sp.M, sp.K) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&lb, CUDA_R_8I, sp.K, sp.N, sp.K) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&lc, CUDA_R_32I, sp.M, sp.N, sp.M) != CUBLAS_STATUS_SUCCESS) {
+            if (lc) cublasLtMatrixLayoutDestroy(lc);
+            if (lb) cublasLtMatrixLayoutDestroy(lb);
+            if (la) cublasLtMatrixLayoutDestroy(la);
+            if (op_desc) cublasLtMatmulDescDestroy(op_desc);
+            std::cout << "  " << sp.label << ": descriptor creation failed\n";
+            continue;
+        }
+
+        const int32_t alpha = 1, beta = 1;
+        const double ops = 2.0 * static_cast<double>(sp.M) * static_cast<double>(sp.N) * static_cast<double>(sp.K);
+
+        for (const size_t ws_cap : ws_caps) {
+            const size_t eff_cap = std::min(ws_cap, ws_dev.size());
+            cublasLtMatmulPreference_t pref = nullptr;
+            if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) continue;
+            cublasLtMatmulPreferenceSetAttribute(
+                pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &eff_cap, sizeof(eff_cap));
+            constexpr int kMaxCand = 16;
+            cublasLtMatmulHeuristicResult_t results[kMaxCand]{};
+            int returned = 0;
+            const cublasStatus_t h_st = cublasLtMatmulAlgoGetHeuristic(
+                c.lt_handle, op_desc, la, lb, lc, lc, pref, kMaxCand, results, &returned);
+            cublasLtMatmulPreferenceDestroy(pref);
+            if (h_st != CUBLAS_STATUS_SUCCESS || returned <= 0) {
+                std::cout << "  " << sp.label << " (ws=" << (eff_cap >> 20) << "MiB): 0 algorithms\n";
+                continue;
+            }
+
+            double r0_tops = 0.0;
+            double best_tops = 0.0;
+            int best_idx = -1;
+            size_t best_ws = 0;
+            const int n_eval = std::min(returned, 8);
+            for (int idx = 0; idx < n_eval; ++idx) {
+                if (results[idx].state != CUBLAS_STATUS_SUCCESS || results[idx].workspaceSize > eff_cap) continue;
+                void* wp = (results[idx].workspaceSize > 0) ? ws_dev.data() : nullptr;
+                const cublasStatus_t w_st = cublasLtMatmul(
+                    c.lt_handle, op_desc, &alpha, a_dev.data(), la, b_dev.data(), lb,
+                    &beta, c_dev.data(), lc, c_dev.data(), lc, &results[idx].algo,
+                    wp, results[idx].workspaceSize, s);
+                if (w_st != CUBLAS_STATUS_SUCCESS || !cuda_ok(cudaStreamSynchronize(s))) continue;
+
+                constexpr int kIters = 5;
+                cudaEventRecord(ev0, s);
+                bool run_ok = true;
+                for (int it = 0; it < kIters; ++it) {
+                    if (cublasLtMatmul(
+                            c.lt_handle, op_desc, &alpha, a_dev.data(), la, b_dev.data(), lb,
+                            &beta, c_dev.data(), lc, c_dev.data(), lc, &results[idx].algo,
+                            wp, results[idx].workspaceSize, s) != CUBLAS_STATUS_SUCCESS) {
+                        run_ok = false;
+                        break;
+                    }
+                }
+                cudaEventRecord(ev1, s);
+                cudaEventSynchronize(ev1);
+                float ms_total = 0.0f;
+                if (!run_ok || cudaEventElapsedTime(&ms_total, ev0, ev1) != cudaSuccess || ms_total <= 0.0f) {
+                    clear_cuda_sticky_error();
+                    continue;
+                }
+                const double ms_avg = static_cast<double>(ms_total) / kIters;
+                const double tops = ops / (ms_avg * 1e9);
+                if (idx == 0) r0_tops = tops;
+                if (tops > best_tops) {
+                    best_tops = tops;
+                    best_idx = idx;
+                    best_ws = results[idx].workspaceSize;
+                }
+            }
+            const double speedup = (r0_tops > 0.0) ? (best_tops / r0_tops) : 1.0;
+            std::cout << std::format(
+                "  {:<20s} ws={:3zu}MiB returned={:2d}: r0={:6.1f} TOPS, best[{}]={:6.1f} TOPS (ws={:5.1f}MiB, {:.2f}x)\n",
+                sp.label, eff_cap >> 20, returned, r0_tops, best_idx, best_tops,
+                static_cast<double>(best_ws) / (1024.0 * 1024.0), speedup);
+        }
+
+        cublasLtMatrixLayoutDestroy(lc);
+        cublasLtMatrixLayoutDestroy(lb);
+        cublasLtMatrixLayoutDestroy(la);
+        cublasLtMatmulDescDestroy(op_desc);
+    }
+
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+}
+
 #else  // !GCTA_USE_CUDA
 
 bool gemm_s8s8s32_tn_dev(int, int, int, const int8_t*, int, const int8_t*, int, int32_t, int32_t*, int, void*) { return false; }
@@ -2697,6 +2848,10 @@ bool syevd_upper_f64_host(int, double*, int, double*) { return false; }
 bool rotate_basis_f32_host(int, int, int, float*, int, const float*, int, int* completed_rows) {
     if (completed_rows) *completed_rows = 0;
     return false;
+}
+
+void bench_int8_heuristics() {
+    std::cout << "[SKIP] bench_int8_heuristics requires a CUDA build.\n";
 }
 
 #endif  // GCTA_USE_CUDA

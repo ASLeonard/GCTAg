@@ -41,6 +41,7 @@
 #endif
 #ifdef __linux__
 #include <sys/mman.h>
+#include <sys/vfs.h>
 #endif
 
 static_assert(sizeof(off_t) >= 8, "posix_span_io requires 64-bit file offsets");
@@ -191,6 +192,24 @@ struct FileByteSpan {
 };
 
 namespace detail {
+
+inline bool is_network_filesystem(int fd) noexcept {
+#if defined(__linux__)
+    if (fd < 0) return false;
+    struct statfs sfs{};
+    if (::fstatfs(fd, &sfs) != 0) return false;
+    const auto ftype = static_cast<uint64_t>(sfs.f_type);
+    return ftype == 0x0BD00BD0ULL  // Lustre (LL_SUPER_MAGIC)
+        || ftype == 0x47504653ULL  // GPFS (Spectrum Scale)
+        || ftype == 0x00006969ULL  // NFS (NFS_SUPER_MAGIC)
+        || ftype == 0x00C36400ULL  // CephFS (CEPH_SUPER_MAGIC)
+        || ftype == 0xFE534D42ULL  // SMB2
+        || ftype == 0xFF534D42ULL; // CIFS
+#else
+    (void)fd;
+    return false;
+#endif
+}
 
 inline bool is_file_mostly_page_cached(int fd, uint64_t start_off, uint64_t end_off) noexcept {
 #if defined(__linux__)
@@ -385,6 +404,10 @@ public:
             }
             const bool force_direct = (dio_env != nullptr && std::strcmp(dio_env, "0") != 0);
             if (!force_direct) {
+                if (is_network_filesystem(buffered_fd)) {
+                    unavailable = true;
+                    return false;
+                }
                 const uint64_t fsize = stat_file_size_throwing(buffered_fd, path);
                 if (fsize < kMinAutoFileBytes || is_file_mostly_page_cached(buffered_fd, 0ULL, fsize)) {
                     unavailable = true;

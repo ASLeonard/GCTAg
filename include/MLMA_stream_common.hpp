@@ -12,16 +12,22 @@
 #include "mlma_woodbury.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <charconv>
 #include <chrono>
 #include <concepts>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <format>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <ranges>
@@ -29,6 +35,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 #ifdef _OPENMP
   #include <omp.h>
@@ -688,22 +695,54 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
         }
     }
 
-    const int BLOCK = block_size;
+    const bool use_gpu_pipe = (use_fast_i8 && q_uk.gpu_cache && q_uk.gpu_cache->valid());
+    const int PIPE_BLOCK = (use_gpu_pipe && tuning.block_size == 0 && block_size >= 4096)
+        ? std::max(2048, ((block_size / 2) / 64) * 64)
+        : block_size;
     // Pad column stride to 64 bytes (avoiding 4096-byte multiples that cause
     // Zen 4 L1D cache-set aliasing) and allocate uninitialized without serial
     // zero-fill so parallel decode first-touches pages cleanly.
     int ldG = (n + 63) / 64 * 64;
     if (ldG % 4096 == 0) ldG += 64;
-    const size_t g_block_bytes = static_cast<size_t>(ldG) * static_cast<size_t>(BLOCK);
-    auto G_block_i8 = make_huge_aligned_uninitialized<int8_t>(g_block_bytes);
-    if (g_block_bytes > 0 && !G_block_i8) {
+    const size_t g_block_bytes = static_cast<size_t>(ldG) * static_cast<size_t>(PIPE_BLOCK);
+
+    struct DecodedSlot {
+        HugeAlignedBuffer<int8_t> G_i8;
+        std::unique_ptr<gcta_gpu::ScopedHostPin> pin;
+        std::vector<uint32_t> exIdx;
+        std::vector<uint8_t> valid_v;
+        std::vector<float> af_v;
+        std::vector<float> additive_af_v;
+        std::vector<float> mu_v;
+        std::vector<float> x_norm_v;
+        Eigen::VectorXf Xt_Vi_y;
+        std::vector<std::vector<int>> snp_miss_samples;
+        int bs = 0;
+        int block_has_miss = 0;
+    };
+    auto init_slot = [&](DecodedSlot& sl, bool try_pin) -> bool {
+        sl.G_i8 = make_huge_aligned_uninitialized<int8_t>(g_block_bytes);
+        if (g_block_bytes > 0 && !sl.G_i8) return false;
+        if (try_pin && g_block_bytes > 0) {
+            sl.pin = std::make_unique<gcta_gpu::ScopedHostPin>(sl.G_i8.get(), g_block_bytes);
+        }
+        sl.valid_v.assign(static_cast<size_t>(PIPE_BLOCK), 0);
+        sl.af_v.assign(static_cast<size_t>(PIPE_BLOCK), 0.0f);
+        sl.additive_af_v.assign(static_cast<size_t>(PIPE_BLOCK), 0.0f);
+        sl.mu_v.assign(static_cast<size_t>(PIPE_BLOCK), 0.0f);
+        sl.x_norm_v.assign(static_cast<size_t>(PIPE_BLOCK), 0.0f);
+        sl.Xt_Vi_y.resize(PIPE_BLOCK);
+        sl.snp_miss_samples.resize(static_cast<size_t>(PIPE_BLOCK));
+        return true;
+    };
+
+    std::array<DecodedSlot, 2> slots;
+    if (!init_slot(slots[0], use_gpu_pipe)) {
         LOGGER.e(0, "Failed to allocate int8 genotype streaming block.");
     }
-    gcta_gpu::ScopedHostPin pin_g_block(
-        (use_fast_i8 && q_uk.gpu_cache && q_uk.gpu_cache->valid()) ? G_block_i8.get() : nullptr,
-        g_block_bytes);
-    Eigen::VectorXf Xt_Vi_y(BLOCK);
-    Eigen::VectorXf xvx_diag(BLOCK);
+    const bool pipe_active = use_gpu_pipe && init_slot(slots[1], true);
+
+    Eigen::VectorXf xvx_diag(PIPE_BLOCK);
     Eigen::MatrixXf UkX_scratch;
     AlignedRawBuffer<float, 64> X_panel_f32;
     HugeAlignedBuffer<int32_t> P_i32;
@@ -712,35 +751,28 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
     HugeAlignedBuffer<int32_t> P_hi_cand;
     HugeAlignedBuffer<int32_t> P_lo_cand;
     std::vector<float> scratch_A_f32, scratch_B_f32, scratch_C_f32;
-    std::vector<double> ukx_norm_sq(static_cast<size_t>(BLOCK), 0.0);
-    std::vector<double> ukx_norm_sq_hi(static_cast<size_t>(BLOCK), 0.0);
+    std::vector<double> ukx_norm_sq(static_cast<size_t>(PIPE_BLOCK), 0.0);
+    std::vector<double> ukx_norm_sq_hi(static_cast<size_t>(PIPE_BLOCK), 0.0);
 
-    std::vector<int>     compact_idx(static_cast<size_t>(BLOCK));
-    std::vector<int>     compact_dst(static_cast<size_t>(BLOCK));
-    std::vector<int>     compact_src(static_cast<size_t>(BLOCK));
-    std::vector<uint8_t> compact_valid(static_cast<size_t>(BLOCK), 1);
-    std::vector<float>   compact_mu(static_cast<size_t>(BLOCK));
-    std::vector<float>   compact_x_norm(static_cast<size_t>(BLOCK));
-    Eigen::VectorXf      compact_xt_vi_y(BLOCK);
-    Eigen::VectorXf      compact_xvx(BLOCK);
+    std::vector<int>     compact_idx(static_cast<size_t>(PIPE_BLOCK));
+    std::vector<int>     compact_dst(static_cast<size_t>(PIPE_BLOCK));
+    std::vector<int>     compact_src(static_cast<size_t>(PIPE_BLOCK));
+    std::vector<uint8_t> compact_valid(static_cast<size_t>(PIPE_BLOCK), 1);
+    std::vector<float>   compact_mu(static_cast<size_t>(PIPE_BLOCK));
+    std::vector<float>   compact_x_norm(static_cast<size_t>(PIPE_BLOCK));
+    Eigen::VectorXf      compact_xt_vi_y(PIPE_BLOCK);
+    Eigen::VectorXf      compact_xvx(PIPE_BLOCK);
 
     int snp_done = 0;
     int last_pct = -1;
     if (prof) {
-        prof->block_size = BLOCK;
+        prof->block_size = PIPE_BLOCK;
     }
-
-    std::vector<uint8_t> valid_v(BLOCK, 0);
-    std::vector<float>   af_v(BLOCK, 0.0f);
-    std::vector<float>   additive_af_v(BLOCK, 0.0f);
-    std::vector<float>   mu_v(BLOCK, 0.0f);
-    std::vector<float>   x_norm_v(BLOCK, 0.0f);
-    std::vector<std::vector<int>> snp_miss_samples(BLOCK);
 
     std::vector<std::string> thr_buf(static_cast<size_t>(max_threads));
     const size_t per_thr_reserve = std::max<size_t>(
         64ULL << 10,
-        (static_cast<size_t>(BLOCK) / static_cast<size_t>(max_threads) + 16) * 96);
+        (static_cast<size_t>(PIPE_BLOCK) / static_cast<size_t>(max_threads) + 16) * 96);
     for (auto& tb : thr_buf) tb.reserve(per_thr_reserve);
 
     MlmaAsyncOutState out_state;
@@ -856,8 +888,10 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
     };
     std::vector<BlockCandMeta> block_cands;
 
-    auto callback = [&](uintptr_t* buf, std::span<const uint32_t> exIdx) {
+    auto decode_into_slot = [&](DecodedSlot& sl, uintptr_t* buf, std::span<const uint32_t> exIdx) {
         const int bs = static_cast<int>(exIdx.size());
+        sl.bs = bs;
+        sl.exIdx.assign(exIdx.begin(), exIdx.end());
         int block_has_miss = 0;
 
         const auto t_dec0 = prof ? Clock::now() : Clock::time_point{};
@@ -877,7 +911,7 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
                 float af = 0.0f, add_af = 0.0f;
                 double mu = 0.0;
                 uint32_t nValidN = 0;
-                int8_t* col_i8 = G_block_i8.get() + static_cast<size_t>(i) * static_cast<size_t>(ldG);
+                int8_t* col_i8 = sl.G_i8.get() + static_cast<size_t>(i) * static_cast<size_t>(ldG);
 
                 // Single fused pass over the raw .bed record: int8 column,
                 // exact (c0,c1,c2,c_miss), sum g*vw (+ w2 sums when weighted)
@@ -886,19 +920,19 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
                 BedI8Fused fz;
                 fz.vw = vw_ptr;
                 fz.w2 = unit_weights ? nullptr : w2_ptr;
-                snp_miss_samples[i].clear();
-                fz.miss_list = &snp_miss_samples[i];
+                sl.snp_miss_samples[i].clear();
+                fz.miss_list = &sl.snp_miss_samples[i];
                 geno->getGenoInt8_bed(buf, i, col_i8, af, add_af, mu, nValidN,
                                       miss_ptr, valid, exIdx[i], &fz);
-                valid_v[i]       = static_cast<uint8_t>(valid);
-                af_v[i]          = af;
-                additive_af_v[i] = add_af;
-                mu_v[i]          = static_cast<float>(mu);
+                sl.valid_v[i]       = static_cast<uint8_t>(valid);
+                sl.af_v[i]          = af;
+                sl.additive_af_v[i] = add_af;
+                sl.mu_v[i]          = static_cast<float>(mu);
 
                 if (!valid) {
-                    snp_miss_samples[i].clear();
-                    Xt_Vi_y[i]  = 0.0f;
-                    x_norm_v[i] = 0.0f;
+                    sl.snp_miss_samples[i].clear();
+                    sl.Xt_Vi_y[i]  = 0.0f;
+                    sl.x_norm_v[i] = 0.0f;
                     continue;
                 }
 
@@ -907,7 +941,7 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
                 }
 
                 const double miss_vw = (fz.cmiss != 0) ? fz.miss_vw : 0.0;
-                Xt_Vi_y[i] = static_cast<float>(fz.dot_vw - mu * (S_vw - miss_vw));
+                sl.Xt_Vi_y[i] = static_cast<float>(fz.dot_vw - mu * (S_vw - miss_vw));
                 if (unit_weights) {
                     const int64_t c2 = static_cast<int64_t>(fz.c2);
                     const int64_t c1 = static_cast<int64_t>(fz.c1);
@@ -918,23 +952,31 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
                     const double x_norm_d = static_cast<double>(c0) * a0 * a0
                                           + static_cast<double>(c1) * a1 * a1
                                           + static_cast<double>(c2) * a2 * a2;
-                    x_norm_v[i] = static_cast<float>(x_norm_d);
+                    sl.x_norm_v[i] = static_cast<float>(x_norm_d);
                 } else {
                     const double miss_w2 = (fz.cmiss != 0) ? fz.miss_w2 : 0.0;
                     const double x_norm_d =
                         fz.dot2_w2 - 2.0 * mu * fz.dot_w2 + mu * mu * (S_w2 - miss_w2);
-                    x_norm_v[i] = static_cast<float>(std::max(0.0, x_norm_d));
+                    sl.x_norm_v[i] = static_cast<float>(std::max(0.0, x_norm_d));
                 }
             }
         }
+        sl.block_has_miss = block_has_miss;
         if (prof) {
             prof->decode_s += std::chrono::duration<double>(Clock::now() - t_dec0).count();
         }
+    };
+
+    auto consume_slot = [&](DecodedSlot& sl) {
+        const int bs = sl.bs;
+        const int block_has_miss = sl.block_has_miss;
+        int8_t* const G_ptr = sl.G_i8.get();
+        const std::span<const uint32_t> exIdx(sl.exIdx);
 
         // Compact valid SNPs into [0, n_valid) before Woodbury GEMM so filtered SNPs are skipped cleanly.
         int n_valid = 0;
         for (int i = 0; i < bs; ++i) {
-            if (valid_v[i]) ++n_valid;
+            if (sl.valid_v[i]) ++n_valid;
         }
         const bool use_adaptive = use_fast_i8 && (q_uk.mode == FastMlmaMode::Adaptive);
 
@@ -942,8 +984,8 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
             xvx_diag.head(bs).setZero();
         } else if (n_valid == bs) {
             if (use_fast_i8) {
-                woodbury_xvx_diag_block_fast_i8(wb, q_uk, G_block_i8.get(), ldG, bs,
-                                                valid_v, mu_v, x_norm_v, snp_miss_samples,
+                woodbury_xvx_diag_block_fast_i8(wb, q_uk, G_ptr, ldG, bs,
+                                                sl.valid_v, sl.mu_v, sl.x_norm_v, sl.snp_miss_samples,
                                                 xvx_diag, P_i32,
                                                 scratch_A_f32, scratch_B_f32, scratch_C_f32,
                                                 block_has_miss != 0, &ukx_norm_sq, &thr_miss_acc,
@@ -951,16 +993,16 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
                                                 use_adaptive ? &ukx_norm_sq_hi : nullptr);
                 if (use_adaptive && !use_batch_adaptive) {
                     refine_adaptive_candidates_fast_i8(
-                        wb, q_uk, G_block_i8.get(), ldG, bs,
-                        valid_v, mu_v, x_norm_v, Xt_Vi_y, snp_miss_samples,
+                        wb, q_uk, G_ptr, ldG, bs,
+                        sl.valid_v, sl.mu_v, sl.x_norm_v, sl.Xt_Vi_y, sl.snp_miss_samples,
                         ukx_norm_sq_hi, xvx_diag, block_has_miss != 0,
                         cand_G_buf, P_hi_cand, P_lo_cand, thr_miss_acc,
                         scratch_A_f32, scratch_B_f32, scratch_C_f32, prof);
                 }
             } else {
                 woodbury_xvx_diag_block_i8(wb, u_sum, w_sqrt, unit_weights,
-                                           G_block_i8.get(), ldG, bs,
-                                           valid_v, mu_v, x_norm_v, snp_miss_samples,
+                                           G_ptr, ldG, bs,
+                                           sl.valid_v, sl.mu_v, sl.x_norm_v, sl.snp_miss_samples,
                                            xvx_diag, UkX_scratch, X_panel_f32,
                                            block_has_miss != 0, &ukx_norm_sq,
                                            tuning.sample_tile, tuning.ukx_budget_mb, prof);
@@ -974,18 +1016,18 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
             int n_moves = 0;
             int tail = n_valid;
             for (int dst = 0; dst < n_valid; ++dst) {
-                if (valid_v[dst]) {
+                if (sl.valid_v[dst]) {
                     compact_idx[static_cast<size_t>(dst)]    = dst;
-                    compact_mu[static_cast<size_t>(dst)]     = mu_v[dst];
-                    compact_x_norm[static_cast<size_t>(dst)] = x_norm_v[dst];
-                    compact_xt_vi_y[dst]                     = Xt_Vi_y[dst];
+                    compact_mu[static_cast<size_t>(dst)]     = sl.mu_v[dst];
+                    compact_x_norm[static_cast<size_t>(dst)] = sl.x_norm_v[dst];
+                    compact_xt_vi_y[dst]                     = sl.Xt_Vi_y[dst];
                 } else {
-                    while (!valid_v[tail]) ++tail;
+                    while (!sl.valid_v[tail]) ++tail;
                     const int src = tail++;
                     compact_idx[static_cast<size_t>(dst)]     = src;
-                    compact_mu[static_cast<size_t>(dst)]      = mu_v[src];
-                    compact_x_norm[static_cast<size_t>(dst)]  = x_norm_v[src];
-                    compact_xt_vi_y[dst]                      = Xt_Vi_y[src];
+                    compact_mu[static_cast<size_t>(dst)]      = sl.mu_v[src];
+                    compact_x_norm[static_cast<size_t>(dst)]  = sl.x_norm_v[src];
+                    compact_xt_vi_y[dst]                      = sl.Xt_Vi_y[src];
                     compact_dst[static_cast<size_t>(n_moves)] = dst;
                     compact_src[static_cast<size_t>(n_moves)] = src;
                     ++n_moves;
@@ -996,18 +1038,18 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
                 for (int m = 0; m < n_moves; ++m) {
                     const int dst = compact_dst[static_cast<size_t>(m)];
                     const int src = compact_src[static_cast<size_t>(m)];
-                    std::memcpy(G_block_i8.get() + static_cast<size_t>(dst) * static_cast<size_t>(ldG),
-                                G_block_i8.get() + static_cast<size_t>(src) * static_cast<size_t>(ldG),
+                    std::memcpy(G_ptr + static_cast<size_t>(dst) * static_cast<size_t>(ldG),
+                                G_ptr + static_cast<size_t>(src) * static_cast<size_t>(ldG),
                                 static_cast<size_t>(n));
                     if (block_has_miss != 0) {
-                        snp_miss_samples[static_cast<size_t>(dst)].swap(
-                            snp_miss_samples[static_cast<size_t>(src)]);
+                        sl.snp_miss_samples[static_cast<size_t>(dst)].swap(
+                            sl.snp_miss_samples[static_cast<size_t>(src)]);
                     }
                 }
             }
             if (use_fast_i8) {
-                woodbury_xvx_diag_block_fast_i8(wb, q_uk, G_block_i8.get(), ldG, n_valid,
-                                                compact_valid, compact_mu, compact_x_norm, snp_miss_samples,
+                woodbury_xvx_diag_block_fast_i8(wb, q_uk, G_ptr, ldG, n_valid,
+                                                compact_valid, compact_mu, compact_x_norm, sl.snp_miss_samples,
                                                 compact_xvx, P_i32,
                                                 scratch_A_f32, scratch_B_f32, scratch_C_f32,
                                                 block_has_miss != 0, &ukx_norm_sq, &thr_miss_acc,
@@ -1015,16 +1057,16 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
                                                 use_adaptive ? &ukx_norm_sq_hi : nullptr);
                 if (use_adaptive && !use_batch_adaptive) {
                     refine_adaptive_candidates_fast_i8(
-                        wb, q_uk, G_block_i8.get(), ldG, n_valid,
-                        compact_valid, compact_mu, compact_x_norm, compact_xt_vi_y, snp_miss_samples,
+                        wb, q_uk, G_ptr, ldG, n_valid,
+                        compact_valid, compact_mu, compact_x_norm, compact_xt_vi_y, sl.snp_miss_samples,
                         ukx_norm_sq_hi, compact_xvx, block_has_miss != 0,
                         cand_G_buf, P_hi_cand, P_lo_cand, thr_miss_acc,
                         scratch_A_f32, scratch_B_f32, scratch_C_f32, prof);
                 }
             } else {
                 woodbury_xvx_diag_block_i8(wb, u_sum, w_sqrt, unit_weights,
-                                           G_block_i8.get(), ldG, n_valid,
-                                           compact_valid, compact_mu, compact_x_norm, snp_miss_samples,
+                                           G_ptr, ldG, n_valid,
+                                           compact_valid, compact_mu, compact_x_norm, sl.snp_miss_samples,
                                            compact_xvx, UkX_scratch, X_panel_f32,
                                            block_has_miss != 0, &ukx_norm_sq,
                                            tuning.sample_tile, tuning.ukx_budget_mb, prof);
@@ -1039,11 +1081,11 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
             block_cands.clear();
             if (n_valid == bs) {
                 for (int j = 0; j < bs; ++j) {
-                    if (!valid_v[j]) continue;
-                    const double num = static_cast<double>(Xt_Vi_y[j]);
+                    if (!sl.valid_v[j]) continue;
+                    const double num = static_cast<double>(sl.Xt_Vi_y[j]);
                     const double den = static_cast<double>(xvx_diag[j]);
                     if ((den <= 0.0 && num != 0.0) || (den > 0.0 && (num * num / den) >= 4.5)) {
-                        block_cands.push_back({j, j, mu_v[j], x_norm_v[j], ukx_norm_sq_hi[j]});
+                        block_cands.push_back({j, j, sl.mu_v[j], sl.x_norm_v[j], ukx_norm_sq_hi[j]});
                     }
                 }
             } else if (n_valid > 0) {
@@ -1061,8 +1103,8 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
 
             if (pending_blocks.empty() && block_cands.empty()) {
                 const auto t_fmt0 = prof ? Clock::now() : Clock::time_point{};
-                format_and_buffer_mlma_block(bs, exIdx, marker, valid_v, additive_af_v,
-                                             Xt_Vi_y, xvx_diag, log_pval,
+                format_and_buffer_mlma_block(bs, exIdx, marker, sl.valid_v, sl.additive_af_v,
+                                             sl.Xt_Vi_y, xvx_diag, log_pval,
                                              thr_buf, out_state, writer);
                 if (prof) {
                     prof->format_write_s += std::chrono::duration<double>(Clock::now() - t_fmt0).count();
@@ -1075,9 +1117,9 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
                 const int blk_id = static_cast<int>(pending_blocks.size());
                 PendingMlmaBlock blk;
                 blk.exIdx.assign(exIdx.begin(), exIdx.end());
-                blk.valid_v.assign(valid_v.begin(), valid_v.begin() + bs);
-                blk.additive_af_v.assign(additive_af_v.begin(), additive_af_v.begin() + bs);
-                blk.Xt_Vi_y = Xt_Vi_y.head(bs);
+                blk.valid_v.assign(sl.valid_v.begin(), sl.valid_v.begin() + bs);
+                blk.additive_af_v.assign(sl.additive_af_v.begin(), sl.additive_af_v.begin() + bs);
+                blk.Xt_Vi_y = sl.Xt_Vi_y.head(bs);
                 blk.xvx_diag = xvx_diag.head(bs);
                 pending_blocks.push_back(std::move(blk));
 
@@ -1101,7 +1143,7 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
                         const size_t dst_c = static_cast<size_t>(base_c + t);
                         int8_t* const dst_col = cand_G_buf.data() + dst_c * static_cast<size_t>(ldG);
                         std::memcpy(dst_col,
-                                    G_block_i8.get() + static_cast<size_t>(m.col_in_g) * static_cast<size_t>(ldG),
+                                    G_ptr + static_cast<size_t>(m.col_in_g) * static_cast<size_t>(ldG),
                                     static_cast<size_t>(n));
                         const int n_pad16 = (n + 15) & ~15;
                         if (n_pad16 > n && ldG >= n_pad16) {
@@ -1112,8 +1154,8 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
                         cand_mu[dst_c]      = m.mu;
                         cand_x_norm[dst_c]  = m.x_norm;
                         cand_ukx_hi[dst_c]  = m.ukx_hi;
-                        if (block_has_miss != 0 && !snp_miss_samples[static_cast<size_t>(m.col_in_g)].empty()) {
-                            cand_miss_samples[dst_c] = snp_miss_samples[static_cast<size_t>(m.col_in_g)];
+                        if (block_has_miss != 0 && !sl.snp_miss_samples[static_cast<size_t>(m.col_in_g)].empty()) {
+                            cand_miss_samples[dst_c] = sl.snp_miss_samples[static_cast<size_t>(m.col_in_g)];
                         } else {
                             cand_miss_samples[dst_c].clear();
                         }
@@ -1140,8 +1182,8 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
             }
         } else {
             const auto t_fmt0 = prof ? Clock::now() : Clock::time_point{};
-            format_and_buffer_mlma_block(bs, exIdx, marker, valid_v, additive_af_v,
-                                         Xt_Vi_y, xvx_diag, log_pval,
+            format_and_buffer_mlma_block(bs, exIdx, marker, sl.valid_v, sl.additive_af_v,
+                                         sl.Xt_Vi_y, xvx_diag, log_pval,
                                          thr_buf, out_state, writer);
             if (prof) {
                 prof->format_write_s += std::chrono::duration<double>(Clock::now() - t_fmt0).count();
@@ -1163,12 +1205,111 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
 
     std::vector<uint32_t> extractIndex(total_m);
     std::iota(extractIndex.begin(), extractIndex.end(), 0u);
-    geno->loopDouble(extractIndex, BLOCK,
-                     /*bMakeGeno*/   true,
-                     /*bGenoCenter*/ true,
-                     /*bGenoStd*/    false,
-                     /*bMakeMiss*/   false,
-                     {callback});
+
+    if (pipe_active) {
+        std::mutex pipe_mu;
+        std::condition_variable pipe_free_cv;
+        std::condition_variable pipe_ready_cv;
+        std::array<bool, 2> pipe_in_use{false, false};
+        std::deque<int> pipe_ready;
+        bool pipe_done = false;
+        bool pipe_stop = false;
+        std::exception_ptr pipe_err;
+
+        std::jthread gpu_worker([&]() {
+            while (true) {
+                int s = -1;
+                {
+                    std::unique_lock<std::mutex> lk(pipe_mu);
+                    pipe_ready_cv.wait(lk, [&]() { return pipe_stop || pipe_done || !pipe_ready.empty(); });
+                    if (pipe_stop) break;
+                    if (pipe_ready.empty()) {
+                        if (pipe_done) break;
+                        continue;
+                    }
+                    s = pipe_ready.front();
+                    pipe_ready.pop_front();
+                }
+                try {
+                    consume_slot(slots[static_cast<size_t>(s)]);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(pipe_mu);
+                    pipe_err = std::current_exception();
+                    pipe_stop = true;
+                    pipe_in_use[static_cast<size_t>(s)] = false;
+                    pipe_free_cv.notify_all();
+                    break;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(pipe_mu);
+                    pipe_in_use[static_cast<size_t>(s)] = false;
+                }
+                pipe_free_cv.notify_one();
+            }
+        });
+
+        auto stop_worker = [&]() {
+            {
+                std::lock_guard<std::mutex> lk(pipe_mu);
+                pipe_done = true;
+            }
+            pipe_ready_cv.notify_all();
+            if (gpu_worker.joinable()) gpu_worker.join();
+        };
+
+        auto pipe_callback = [&](uintptr_t* buf, std::span<const uint32_t> exIdx) {
+            int s = -1;
+            {
+                std::unique_lock<std::mutex> lk(pipe_mu);
+                pipe_free_cv.wait(lk, [&]() { return pipe_err || !pipe_in_use[0] || !pipe_in_use[1]; });
+                if (pipe_err) std::rethrow_exception(pipe_err);
+                s = !pipe_in_use[0] ? 0 : 1;
+                pipe_in_use[static_cast<size_t>(s)] = true;
+            }
+            try {
+                decode_into_slot(slots[static_cast<size_t>(s)], buf, exIdx);
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lk(pipe_mu);
+                    pipe_in_use[static_cast<size_t>(s)] = false;
+                    pipe_stop = true;
+                }
+                pipe_free_cv.notify_all();
+                pipe_ready_cv.notify_all();
+                throw;
+            }
+            {
+                std::lock_guard<std::mutex> lk(pipe_mu);
+                pipe_ready.push_back(s);
+            }
+            pipe_ready_cv.notify_one();
+        };
+
+        try {
+            geno->loopDouble(extractIndex, PIPE_BLOCK,
+                             /*bMakeGeno*/   true,
+                             /*bGenoCenter*/ true,
+                             /*bGenoStd*/    false,
+                             /*bMakeMiss*/   false,
+                             {pipe_callback});
+        } catch (...) {
+            stop_worker();
+            throw;
+        }
+        stop_worker();
+        if (pipe_err) std::rethrow_exception(pipe_err);
+    } else {
+        auto sync_callback = [&](uintptr_t* buf, std::span<const uint32_t> exIdx) {
+            decode_into_slot(slots[0], buf, exIdx);
+            consume_slot(slots[0]);
+        };
+        geno->loopDouble(extractIndex, PIPE_BLOCK,
+                         /*bMakeGeno*/   true,
+                         /*bGenoCenter*/ true,
+                         /*bGenoStd*/    false,
+                         /*bMakeMiss*/   false,
+                         {sync_callback});
+    }
 
     flush_pending_adaptive();
     out_state.flush(writer);

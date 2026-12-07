@@ -719,6 +719,11 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
         std::vector<std::vector<int>> snp_miss_samples;
         int bs = 0;
         int block_has_miss = 0;
+        int n_valid = 0;
+        std::vector<int> compact_idx;
+        std::vector<float> compact_mu;
+        std::vector<float> compact_x_norm;
+        Eigen::VectorXf compact_xt_vi_y;
     };
     auto init_slot = [&](DecodedSlot& sl, bool try_pin) -> bool {
         sl.G_i8 = make_huge_aligned_uninitialized<int8_t>(g_block_bytes);
@@ -733,6 +738,10 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
         sl.x_norm_v.assign(static_cast<size_t>(PIPE_BLOCK), 0.0f);
         sl.Xt_Vi_y.resize(PIPE_BLOCK);
         sl.snp_miss_samples.resize(static_cast<size_t>(PIPE_BLOCK));
+        sl.compact_idx.assign(static_cast<size_t>(PIPE_BLOCK), 0);
+        sl.compact_mu.assign(static_cast<size_t>(PIPE_BLOCK), 0.0f);
+        sl.compact_x_norm.assign(static_cast<size_t>(PIPE_BLOCK), 0.0f);
+        sl.compact_xt_vi_y.resize(PIPE_BLOCK);
         return true;
     };
 
@@ -740,7 +749,16 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
     if (!init_slot(slots[0], use_gpu_pipe)) {
         LOGGER.e(0, "Failed to allocate int8 genotype streaming block.");
     }
-    const bool pipe_active = use_gpu_pipe && init_slot(slots[1], true);
+    const int n_pad64 = (n + 63) & ~63;
+    bool pipe_active = use_gpu_pipe && init_slot(slots[1], true) &&
+                       q_uk.gpu_cache->begin_async_pipeline(PIPE_BLOCK, ldG);
+    struct AsyncPipeGuard {
+        gcta_gpu::WoodburyGpuCache* cache = nullptr;
+        bool active = false;
+        ~AsyncPipeGuard() {
+            if (active && cache) cache->end_async_pipeline();
+        }
+    } async_pipe_guard{use_gpu_pipe ? q_uk.gpu_cache.get() : nullptr, pipe_active};
 
     Eigen::VectorXf xvx_diag(PIPE_BLOCK);
     Eigen::MatrixXf UkX_scratch;
@@ -754,13 +772,9 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
     std::vector<double> ukx_norm_sq(static_cast<size_t>(PIPE_BLOCK), 0.0);
     std::vector<double> ukx_norm_sq_hi(static_cast<size_t>(PIPE_BLOCK), 0.0);
 
-    std::vector<int>     compact_idx(static_cast<size_t>(PIPE_BLOCK));
     std::vector<int>     compact_dst(static_cast<size_t>(PIPE_BLOCK));
     std::vector<int>     compact_src(static_cast<size_t>(PIPE_BLOCK));
     std::vector<uint8_t> compact_valid(static_cast<size_t>(PIPE_BLOCK), 1);
-    std::vector<float>   compact_mu(static_cast<size_t>(PIPE_BLOCK));
-    std::vector<float>   compact_x_norm(static_cast<size_t>(PIPE_BLOCK));
-    Eigen::VectorXf      compact_xt_vi_y(PIPE_BLOCK);
     Eigen::VectorXf      compact_xvx(PIPE_BLOCK);
 
     int snp_done = 0;
@@ -935,6 +949,9 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
                     sl.x_norm_v[i] = 0.0f;
                     continue;
                 }
+                if (n_pad64 > n && ldG >= n_pad64) {
+                    std::memset(col_i8 + n, 0, static_cast<size_t>(n_pad64 - n));
+                }
 
                 if (fz.cmiss != 0) {
                     block_has_miss = 1;
@@ -967,113 +984,90 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
         }
     };
 
-    auto consume_slot = [&](DecodedSlot& sl) {
-        const int bs = sl.bs;
-        const int block_has_miss = sl.block_has_miss;
-        int8_t* const G_ptr = sl.G_i8.get();
-        const std::span<const uint32_t> exIdx(sl.exIdx);
+    const bool use_adaptive = use_fast_i8 && (q_uk.mode == FastMlmaMode::Adaptive);
 
-        // Compact valid SNPs into [0, n_valid) before Woodbury GEMM so filtered SNPs are skipped cleanly.
+    auto prepare_slot = [&](DecodedSlot& sl) {
+        const int bs = sl.bs;
+        int8_t* const G_ptr = sl.G_i8.get();
         int n_valid = 0;
         for (int i = 0; i < bs; ++i) {
             if (sl.valid_v[i]) ++n_valid;
         }
-        const bool use_adaptive = use_fast_i8 && (q_uk.mode == FastMlmaMode::Adaptive);
+        sl.n_valid = n_valid;
+        if (n_valid <= 0 || n_valid >= bs) return;
+
+        // In-place tail-swap compaction: leave valid SNPs in [0, n_valid) untouched
+        // and move only valid SNPs from [n_valid, bs) into the invalid slots of [0, n_valid).
+        // Because Woodbury xvx_diag computation is column-order-independent and
+        // compact_idx scatters results back, this reduces copied columns from O(n_valid)
+        // to min(n_invalid, n_valid) and makes all (dst, src) moves pairwise disjoint.
+        int n_moves = 0;
+        int tail = n_valid;
+        for (int dst = 0; dst < n_valid; ++dst) {
+            if (sl.valid_v[dst]) {
+                sl.compact_idx[static_cast<size_t>(dst)]    = dst;
+                sl.compact_mu[static_cast<size_t>(dst)]     = sl.mu_v[dst];
+                sl.compact_x_norm[static_cast<size_t>(dst)] = sl.x_norm_v[dst];
+                sl.compact_xt_vi_y[dst]                     = sl.Xt_Vi_y[dst];
+            } else {
+                while (!sl.valid_v[tail]) ++tail;
+                const int src = tail++;
+                sl.compact_idx[static_cast<size_t>(dst)]     = src;
+                sl.compact_mu[static_cast<size_t>(dst)]      = sl.mu_v[src];
+                sl.compact_x_norm[static_cast<size_t>(dst)]  = sl.x_norm_v[src];
+                sl.compact_xt_vi_y[dst]                      = sl.Xt_Vi_y[src];
+                compact_dst[static_cast<size_t>(n_moves)] = dst;
+                compact_src[static_cast<size_t>(n_moves)] = src;
+                ++n_moves;
+            }
+        }
+        if (n_moves > 0) {
+            const size_t copy_bytes = static_cast<size_t>(std::min(ldG, n_pad64));
+            #pragma omp parallel for schedule(static) if (n_moves >= 4 && n >= 4096)
+            for (int m = 0; m < n_moves; ++m) {
+                const int dst = compact_dst[static_cast<size_t>(m)];
+                const int src = compact_src[static_cast<size_t>(m)];
+                std::memcpy(G_ptr + static_cast<size_t>(dst) * static_cast<size_t>(ldG),
+                            G_ptr + static_cast<size_t>(src) * static_cast<size_t>(ldG),
+                            copy_bytes);
+                if (sl.block_has_miss != 0) {
+                    sl.snp_miss_samples[static_cast<size_t>(dst)].swap(
+                        sl.snp_miss_samples[static_cast<size_t>(src)]);
+                }
+            }
+        }
+    };
+
+    auto finalize_slot_xvx = [&](DecodedSlot& sl) {
+        const int bs = sl.bs;
+        const int n_valid = sl.n_valid;
+        const int block_has_miss = sl.block_has_miss;
+        int8_t* const G_ptr = sl.G_i8.get();
+        const std::span<const uint32_t> exIdx(sl.exIdx);
 
         if (n_valid == 0) {
             xvx_diag.head(bs).setZero();
         } else if (n_valid == bs) {
-            if (use_fast_i8) {
-                woodbury_xvx_diag_block_fast_i8(wb, q_uk, G_ptr, ldG, bs,
-                                                sl.valid_v, sl.mu_v, sl.x_norm_v, sl.snp_miss_samples,
-                                                xvx_diag, P_i32,
-                                                scratch_A_f32, scratch_B_f32, scratch_C_f32,
-                                                block_has_miss != 0, &ukx_norm_sq, &thr_miss_acc,
-                                                tuning.p_budget_mb, tuning.snp_tile, prof,
-                                                use_adaptive ? &ukx_norm_sq_hi : nullptr);
-                if (use_adaptive && !use_batch_adaptive) {
-                    refine_adaptive_candidates_fast_i8(
-                        wb, q_uk, G_ptr, ldG, bs,
-                        sl.valid_v, sl.mu_v, sl.x_norm_v, sl.Xt_Vi_y, sl.snp_miss_samples,
-                        ukx_norm_sq_hi, xvx_diag, block_has_miss != 0,
-                        cand_G_buf, P_hi_cand, P_lo_cand, thr_miss_acc,
-                        scratch_A_f32, scratch_B_f32, scratch_C_f32, prof);
-                }
-            } else {
-                woodbury_xvx_diag_block_i8(wb, u_sum, w_sqrt, unit_weights,
-                                           G_ptr, ldG, bs,
-                                           sl.valid_v, sl.mu_v, sl.x_norm_v, sl.snp_miss_samples,
-                                           xvx_diag, UkX_scratch, X_panel_f32,
-                                           block_has_miss != 0, &ukx_norm_sq,
-                                           tuning.sample_tile, tuning.ukx_budget_mb, prof);
+            if (use_adaptive && !use_batch_adaptive) {
+                refine_adaptive_candidates_fast_i8(
+                    wb, q_uk, G_ptr, ldG, bs,
+                    sl.valid_v, sl.mu_v, sl.x_norm_v, sl.Xt_Vi_y, sl.snp_miss_samples,
+                    ukx_norm_sq_hi, xvx_diag, block_has_miss != 0,
+                    cand_G_buf, P_hi_cand, P_lo_cand, thr_miss_acc,
+                    scratch_A_f32, scratch_B_f32, scratch_C_f32, prof);
             }
         } else {
-            // In-place tail-swap compaction: leave valid SNPs in [0, n_valid) untouched
-            // and move only valid SNPs from [n_valid, bs) into the invalid slots of [0, n_valid).
-            // Because Woodbury xvx_diag computation is column-order-independent and
-            // compact_idx scatters results back, this reduces copied columns from O(n_valid)
-            // to min(n_invalid, n_valid) and makes all (dst, src) moves pairwise disjoint.
-            int n_moves = 0;
-            int tail = n_valid;
-            for (int dst = 0; dst < n_valid; ++dst) {
-                if (sl.valid_v[dst]) {
-                    compact_idx[static_cast<size_t>(dst)]    = dst;
-                    compact_mu[static_cast<size_t>(dst)]     = sl.mu_v[dst];
-                    compact_x_norm[static_cast<size_t>(dst)] = sl.x_norm_v[dst];
-                    compact_xt_vi_y[dst]                     = sl.Xt_Vi_y[dst];
-                } else {
-                    while (!sl.valid_v[tail]) ++tail;
-                    const int src = tail++;
-                    compact_idx[static_cast<size_t>(dst)]     = src;
-                    compact_mu[static_cast<size_t>(dst)]      = sl.mu_v[src];
-                    compact_x_norm[static_cast<size_t>(dst)]  = sl.x_norm_v[src];
-                    compact_xt_vi_y[dst]                      = sl.Xt_Vi_y[src];
-                    compact_dst[static_cast<size_t>(n_moves)] = dst;
-                    compact_src[static_cast<size_t>(n_moves)] = src;
-                    ++n_moves;
-                }
-            }
-            if (n_moves > 0) {
-                #pragma omp parallel for schedule(static) if (n_moves >= 4 && n >= 4096)
-                for (int m = 0; m < n_moves; ++m) {
-                    const int dst = compact_dst[static_cast<size_t>(m)];
-                    const int src = compact_src[static_cast<size_t>(m)];
-                    std::memcpy(G_ptr + static_cast<size_t>(dst) * static_cast<size_t>(ldG),
-                                G_ptr + static_cast<size_t>(src) * static_cast<size_t>(ldG),
-                                static_cast<size_t>(n));
-                    if (block_has_miss != 0) {
-                        sl.snp_miss_samples[static_cast<size_t>(dst)].swap(
-                            sl.snp_miss_samples[static_cast<size_t>(src)]);
-                    }
-                }
-            }
-            if (use_fast_i8) {
-                woodbury_xvx_diag_block_fast_i8(wb, q_uk, G_ptr, ldG, n_valid,
-                                                compact_valid, compact_mu, compact_x_norm, sl.snp_miss_samples,
-                                                compact_xvx, P_i32,
-                                                scratch_A_f32, scratch_B_f32, scratch_C_f32,
-                                                block_has_miss != 0, &ukx_norm_sq, &thr_miss_acc,
-                                                tuning.p_budget_mb, tuning.snp_tile, prof,
-                                                use_adaptive ? &ukx_norm_sq_hi : nullptr);
-                if (use_adaptive && !use_batch_adaptive) {
-                    refine_adaptive_candidates_fast_i8(
-                        wb, q_uk, G_ptr, ldG, n_valid,
-                        compact_valid, compact_mu, compact_x_norm, compact_xt_vi_y, sl.snp_miss_samples,
-                        ukx_norm_sq_hi, compact_xvx, block_has_miss != 0,
-                        cand_G_buf, P_hi_cand, P_lo_cand, thr_miss_acc,
-                        scratch_A_f32, scratch_B_f32, scratch_C_f32, prof);
-                }
-            } else {
-                woodbury_xvx_diag_block_i8(wb, u_sum, w_sqrt, unit_weights,
-                                           G_ptr, ldG, n_valid,
-                                           compact_valid, compact_mu, compact_x_norm, sl.snp_miss_samples,
-                                           compact_xvx, UkX_scratch, X_panel_f32,
-                                           block_has_miss != 0, &ukx_norm_sq,
-                                           tuning.sample_tile, tuning.ukx_budget_mb, prof);
+            if (use_adaptive && !use_batch_adaptive) {
+                refine_adaptive_candidates_fast_i8(
+                    wb, q_uk, G_ptr, ldG, n_valid,
+                    compact_valid, sl.compact_mu, sl.compact_x_norm, sl.compact_xt_vi_y, sl.snp_miss_samples,
+                    ukx_norm_sq_hi, compact_xvx, block_has_miss != 0,
+                    cand_G_buf, P_hi_cand, P_lo_cand, thr_miss_acc,
+                    scratch_A_f32, scratch_B_f32, scratch_C_f32, prof);
             }
             xvx_diag.head(bs).setZero();
             for (int c = 0; c < n_valid; ++c) {
-                xvx_diag[compact_idx[static_cast<size_t>(c)]] = compact_xvx[c];
+                xvx_diag[sl.compact_idx[static_cast<size_t>(c)]] = compact_xvx[c];
             }
         }
 
@@ -1090,12 +1084,12 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
                 }
             } else if (n_valid > 0) {
                 for (int c = 0; c < n_valid; ++c) {
-                    const double num = static_cast<double>(compact_xt_vi_y[c]);
+                    const double num = static_cast<double>(sl.compact_xt_vi_y[c]);
                     const double den = static_cast<double>(compact_xvx[c]);
                     if ((den <= 0.0 && num != 0.0) || (den > 0.0 && (num * num / den) >= 4.5)) {
-                        block_cands.push_back({c, compact_idx[static_cast<size_t>(c)],
-                                               compact_mu[static_cast<size_t>(c)],
-                                               compact_x_norm[static_cast<size_t>(c)],
+                        block_cands.push_back({c, sl.compact_idx[static_cast<size_t>(c)],
+                                               sl.compact_mu[static_cast<size_t>(c)],
+                                               sl.compact_x_norm[static_cast<size_t>(c)],
                                                ukx_norm_sq_hi[static_cast<size_t>(c)]});
                     }
                 }
@@ -1203,101 +1197,181 @@ inline void run_mlma_stream_association_woodbury_i8(const WoodburyMLMACache& wb,
         }
     };
 
+    auto run_sync_xvx_prepared = [&](DecodedSlot& sl) {
+        const int bs = sl.bs;
+        const int n_valid = sl.n_valid;
+        if (n_valid > 0) {
+            const bool compacted = (n_valid < bs);
+            const auto& v_ref = compacted ? compact_valid : sl.valid_v;
+            const auto& mu_ref = compacted ? sl.compact_mu : sl.mu_v;
+            const auto& xn_ref = compacted ? sl.compact_x_norm : sl.x_norm_v;
+            Eigen::VectorXf& out_xvx = compacted ? compact_xvx : xvx_diag;
+            if (use_fast_i8) {
+                woodbury_xvx_diag_block_fast_i8(wb, q_uk, sl.G_i8.get(), ldG, n_valid,
+                                                v_ref, mu_ref, xn_ref, sl.snp_miss_samples,
+                                                out_xvx, P_i32,
+                                                scratch_A_f32, scratch_B_f32, scratch_C_f32,
+                                                sl.block_has_miss != 0, &ukx_norm_sq, &thr_miss_acc,
+                                                tuning.p_budget_mb, tuning.snp_tile, prof,
+                                                use_adaptive ? &ukx_norm_sq_hi : nullptr);
+            } else {
+                woodbury_xvx_diag_block_i8(wb, u_sum, w_sqrt, unit_weights,
+                                           sl.G_i8.get(), ldG, n_valid,
+                                           v_ref, mu_ref, xn_ref, sl.snp_miss_samples,
+                                           out_xvx, UkX_scratch, X_panel_f32,
+                                           sl.block_has_miss != 0, &ukx_norm_sq,
+                                           tuning.sample_tile, tuning.ukx_budget_mb, prof);
+            }
+        }
+        finalize_slot_xvx(sl);
+    };
+
+    auto consume_slot = [&](DecodedSlot& sl) {
+        prepare_slot(sl);
+        run_sync_xvx_prepared(sl);
+    };
+
+    auto finish_async_slot = [&](int s) -> bool {
+        DecodedSlot& sl = slots[static_cast<size_t>(s)];
+        const int cols = sl.n_valid;
+        if (cols > 0) {
+            const bool compacted = (cols < sl.bs);
+            const auto& v_ref = compacted ? compact_valid : sl.valid_v;
+            const auto& mu_ref = compacted ? sl.compact_mu : sl.mu_v;
+            const auto& xn_ref = compacted ? sl.compact_x_norm : sl.x_norm_v;
+            Eigen::VectorXf& out_xvx = compacted ? compact_xvx : xvx_diag;
+
+            std::fill_n(ukx_norm_sq.data(), cols, 0.0);
+            if (use_adaptive) {
+                std::fill_n(ukx_norm_sq_hi.data(), cols, 0.0);
+            }
+            if (sl.block_has_miss != 0) {
+                woodbury_ensure_miss_buf_fast_i8(q_uk, max_threads, thr_miss_acc);
+            }
+
+            const double red_before = prof ? prof->xvx_reduce_s : 0.0;
+            const auto t_gpu0 = prof ? Clock::now() : Clock::time_point{};
+            const bool ok = q_uk.gpu_cache->finish_async_gemms(
+                s, [&](size_t ti, const int32_t* p_host, int ldP) {
+                    woodbury_reduce_projected_tile_fast_i8(
+                        wb, q_uk, ti, p_host, ldP, 0, cols,
+                        v_ref, mu_ref, xn_ref, sl.snp_miss_samples,
+                        sl.block_has_miss != 0, ukx_norm_sq,
+                        use_adaptive ? &ukx_norm_sq_hi : nullptr,
+                        thr_miss_acc, out_xvx, prof);
+                });
+            if (prof) {
+                const double dt = std::chrono::duration<double>(Clock::now() - t_gpu0).count();
+                const double red_dt = prof->xvx_reduce_s - red_before;
+                prof->xvx_gemm_s += std::max(0.0, dt - red_dt);
+            }
+            if (!ok) {
+                return false;
+            }
+        }
+        finalize_slot_xvx(sl);
+        return true;
+    };
+
     std::vector<uint32_t> extractIndex(total_m);
     std::iota(extractIndex.begin(), extractIndex.end(), 0u);
 
     if (pipe_active) {
-        std::mutex pipe_mu;
-        std::condition_variable pipe_free_cv;
-        std::condition_variable pipe_ready_cv;
-        std::array<bool, 2> pipe_in_use{false, false};
-        std::deque<int> pipe_ready;
-        bool pipe_done = false;
-        bool pipe_stop = false;
-        std::exception_ptr pipe_err;
-
-        std::jthread gpu_worker([&]() {
-            while (true) {
-                int s = -1;
-                {
-                    std::unique_lock<std::mutex> lk(pipe_mu);
-                    pipe_ready_cv.wait(lk, [&]() { return pipe_stop || pipe_done || !pipe_ready.empty(); });
-                    if (pipe_stop) break;
-                    if (pipe_ready.empty()) {
-                        if (pipe_done) break;
-                        continue;
-                    }
-                    s = pipe_ready.front();
-                    pipe_ready.pop_front();
-                }
-                try {
-                    consume_slot(slots[static_cast<size_t>(s)]);
-                } catch (...) {
-                    std::lock_guard<std::mutex> lk(pipe_mu);
-                    pipe_err = std::current_exception();
-                    pipe_stop = true;
-                    pipe_in_use[static_cast<size_t>(s)] = false;
-                    pipe_free_cv.notify_all();
-                    break;
-                }
-                {
-                    std::lock_guard<std::mutex> lk(pipe_mu);
-                    pipe_in_use[static_cast<size_t>(s)] = false;
-                }
-                pipe_free_cv.notify_one();
-            }
-        });
-
-        auto stop_worker = [&]() {
-            {
-                std::lock_guard<std::mutex> lk(pipe_mu);
-                pipe_done = true;
-            }
-            pipe_ready_cv.notify_all();
-            if (gpu_worker.joinable()) gpu_worker.join();
-        };
+        int next_slot = 0;
+        int prev_slot = -1;
+        bool async_fallback = false;
 
         auto pipe_callback = [&](uintptr_t* buf, std::span<const uint32_t> exIdx) {
-            int s = -1;
-            {
-                std::unique_lock<std::mutex> lk(pipe_mu);
-                pipe_free_cv.wait(lk, [&]() { return pipe_err || !pipe_in_use[0] || !pipe_in_use[1]; });
-                if (pipe_err) std::rethrow_exception(pipe_err);
-                s = !pipe_in_use[0] ? 0 : 1;
-                pipe_in_use[static_cast<size_t>(s)] = true;
+            if (async_fallback) {
+                decode_into_slot(slots[0], buf, exIdx);
+                consume_slot(slots[0]);
+                return;
             }
-            try {
-                decode_into_slot(slots[static_cast<size_t>(s)], buf, exIdx);
-            } catch (...) {
-                {
-                    std::lock_guard<std::mutex> lk(pipe_mu);
-                    pipe_in_use[static_cast<size_t>(s)] = false;
-                    pipe_stop = true;
+
+            const int cur_s = next_slot;
+            next_slot ^= 1;
+
+            const auto t_wait0 = prof ? Clock::now() : Clock::time_point{};
+            const bool h2d_free = q_uk.gpu_cache->wait_async_h2d_slot(cur_s);
+            if (prof) {
+                prof->xvx_gemm_s += std::chrono::duration<double>(Clock::now() - t_wait0).count();
+            }
+            if (!h2d_free) {
+                q_uk.gpu_cache->end_async_pipeline();
+                async_pipe_guard.active = false;
+                if (prev_slot >= 0) {
+                    run_sync_xvx_prepared(slots[static_cast<size_t>(prev_slot)]);
+                    prev_slot = -1;
                 }
-                pipe_free_cv.notify_all();
-                pipe_ready_cv.notify_all();
-                throw;
+                decode_into_slot(slots[static_cast<size_t>(cur_s)], buf, exIdx);
+                consume_slot(slots[static_cast<size_t>(cur_s)]);
+                async_fallback = true;
+                return;
             }
-            {
-                std::lock_guard<std::mutex> lk(pipe_mu);
-                pipe_ready.push_back(s);
+
+            decode_into_slot(slots[static_cast<size_t>(cur_s)], buf, exIdx);
+            prepare_slot(slots[static_cast<size_t>(cur_s)]);
+
+            const auto t_sub0 = prof ? Clock::now() : Clock::time_point{};
+            const bool h2d_ok = q_uk.gpu_cache->submit_async_h2d(
+                cur_s, slots[static_cast<size_t>(cur_s)].n_valid,
+                slots[static_cast<size_t>(cur_s)].G_i8.get(), ldG);
+            if (prof) {
+                prof->xvx_gemm_s += std::chrono::duration<double>(Clock::now() - t_sub0).count();
             }
-            pipe_ready_cv.notify_one();
+            if (!h2d_ok) {
+                q_uk.gpu_cache->end_async_pipeline();
+                async_pipe_guard.active = false;
+                if (prev_slot >= 0) {
+                    run_sync_xvx_prepared(slots[static_cast<size_t>(prev_slot)]);
+                    prev_slot = -1;
+                }
+                run_sync_xvx_prepared(slots[static_cast<size_t>(cur_s)]);
+                async_fallback = true;
+                return;
+            }
+
+            if (prev_slot >= 0 && !finish_async_slot(prev_slot)) {
+                q_uk.gpu_cache->end_async_pipeline();
+                async_pipe_guard.active = false;
+                run_sync_xvx_prepared(slots[static_cast<size_t>(prev_slot)]);
+                prev_slot = -1;
+                run_sync_xvx_prepared(slots[static_cast<size_t>(cur_s)]);
+                async_fallback = true;
+                return;
+            }
+
+            const auto t_launch0 = prof ? Clock::now() : Clock::time_point{};
+            const bool launch_ok = q_uk.gpu_cache->launch_async_gemms(cur_s);
+            if (prof) {
+                prof->xvx_gemm_s += std::chrono::duration<double>(Clock::now() - t_launch0).count();
+            }
+            if (!launch_ok) {
+                q_uk.gpu_cache->end_async_pipeline();
+                async_pipe_guard.active = false;
+                prev_slot = -1;
+                run_sync_xvx_prepared(slots[static_cast<size_t>(cur_s)]);
+                async_fallback = true;
+                return;
+            }
+
+            prev_slot = cur_s;
         };
 
-        try {
-            geno->loopDouble(extractIndex, PIPE_BLOCK,
-                             /*bMakeGeno*/   true,
-                             /*bGenoCenter*/ true,
-                             /*bGenoStd*/    false,
-                             /*bMakeMiss*/   false,
-                             {pipe_callback});
-        } catch (...) {
-            stop_worker();
-            throw;
+        geno->loopDouble(extractIndex, PIPE_BLOCK,
+                         /*bMakeGeno*/   true,
+                         /*bGenoCenter*/ true,
+                         /*bGenoStd*/    false,
+                         /*bMakeMiss*/   false,
+                         {pipe_callback});
+
+        if (prev_slot >= 0 && !async_fallback && !finish_async_slot(prev_slot)) {
+            q_uk.gpu_cache->end_async_pipeline();
+            async_pipe_guard.active = false;
+            run_sync_xvx_prepared(slots[static_cast<size_t>(prev_slot)]);
         }
-        stop_worker();
-        if (pipe_err) std::rethrow_exception(pipe_err);
+        q_uk.gpu_cache->end_async_pipeline();
+        async_pipe_guard.active = false;
     } else {
         auto sync_callback = [&](uintptr_t* buf, std::span<const uint32_t> exIdx) {
             decode_into_slot(slots[0], buf, exIdx);

@@ -2487,9 +2487,10 @@ private:
                             static_cast<size_t>(ldK),
                             valid_mu_.data(), r_raw_.data() + s_beg);
                     }
-                    const int K_pad16 = (K + 15) & ~15;
-                    if (K_pad16 > K && K_pad16 <= ldK) {
-                        const size_t pad_bytes = static_cast<size_t>(K_pad16 - K);
+                    const int K_pad64 = (K + 63) & ~63;
+                    const int K_pad = (K_pad64 <= ldK) ? K_pad64 : ((K + 15) & ~15);
+                    if (K_pad > K && K_pad <= ldK) {
+                        const size_t pad_bytes = static_cast<size_t>(K_pad - K);
                         for (int s = s_beg; s < s_end; ++s) {
                             std::memset(kmajor_base + static_cast<size_t>(s) * ldK + K, 0, pad_bytes);
                         }
@@ -2635,8 +2636,9 @@ private:
         if (grm_is_i32_) {
             const int32_t beta = first_accum ? 0 : 1;
             if (gpu_session_.has_resident_c()) {
+                const int K_gpu = (((K + 63) & ~63) <= ldK) ? ((K + 63) & ~63) : K;
                 if (!gpu_session_.accumulate_block_i32(
-                        K, decode_rows, ldK, kmajor_base,
+                        K_gpu, decode_rows, ldK, kmajor_base,
                         tile_rs_, tile_rows_, H,
                         is_rowmajor,
                         cfg_.diag_mode == gcta_cli::GrmDiagMode::Fused,
@@ -2805,8 +2807,9 @@ private:
         bool gpu_blk, bool row_major, int global_r0, int c0,
         int rows, int cols, int K, int ldK, const int8_t* kmajor_base)
     {
+        const int K_gpu = (((K + 63) & ~63) <= ldK) ? ((K + 63) & ~63) : K;
         if (gpu_blk && gpu_session_.compute_f64_strip_gemm(
-                global_r0, c0, rows, cols, K, ldK, i32_tile_.data(), row_major ? cols : rows, row_major)) {
+                global_r0, c0, rows, cols, K_gpu, ldK, i32_tile_.data(), row_major ? cols : rows, row_major)) {
             return;
         }
         const int8_t* const A_s = kmajor_base + static_cast<size_t>(global_r0) * ldK;
@@ -2826,8 +2829,9 @@ private:
         bool gpu_blk, bool row_major, int global_r0,
         int rows, int K, int ldK, const int8_t* kmajor_base)
     {
+        const int K_gpu = (((K + 63) & ~63) <= ldK) ? ((K + 63) & ~63) : K;
         if (gpu_blk && gpu_session_.compute_f64_diag_syrk_lower(
-                global_r0, rows, K, ldK, i32_tile_.data(), rows, cfg_.diag_block, row_major)) {
+                global_r0, rows, K_gpu, ldK, i32_tile_.data(), rows, cfg_.diag_block, row_major)) {
             return;
         }
         const int8_t* const A_s = kmajor_base + static_cast<size_t>(global_r0) * ldK;

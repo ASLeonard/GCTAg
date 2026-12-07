@@ -192,6 +192,18 @@ void test_gpu_lifecycle() {
     CHECK_TRUE(!gcta_gpu::has_fp16_hmma());
     CHECK_EQ(gcta_gpu::usable_vram_bytes(), size_t{0});
 
+    {
+        gcta_gpu::WoodburyGpuCache empty_wb;
+        int8_t dummy_g = 0;
+        CHECK_TRUE(!empty_wb.valid());
+        CHECK_TRUE(!empty_wb.begin_async_pipeline(16, 64));
+        CHECK_TRUE(!empty_wb.wait_async_h2d_slot(0));
+        CHECK_TRUE(!empty_wb.submit_async_h2d(0, 16, &dummy_g, 64));
+        CHECK_TRUE(!empty_wb.launch_async_gemms(0));
+        CHECK_TRUE(!empty_wb.finish_async_gemms(0, [](size_t, const int32_t*, int) {}));
+        empty_wb.end_async_pipeline();
+    }
+
 #ifndef GCTA_USE_CUDA
     bool threw = false;
     try {
@@ -216,6 +228,18 @@ void test_gpu_lifecycle() {
         CHECK_TRUE(threw);
         CHECK_TRUE(!gcta_gpu::is_active());
         CHECK_EQ(gcta_gpu::usable_vram_bytes(), size_t{0});
+
+    {
+        gcta_gpu::WoodburyGpuCache empty_wb;
+        int8_t dummy_g = 0;
+        CHECK_TRUE(!empty_wb.valid());
+        CHECK_TRUE(!empty_wb.begin_async_pipeline(16, 64));
+        CHECK_TRUE(!empty_wb.wait_async_h2d_slot(0));
+        CHECK_TRUE(!empty_wb.submit_async_h2d(0, 16, &dummy_g, 64));
+        CHECK_TRUE(!empty_wb.launch_async_gemms(0));
+        CHECK_TRUE(!empty_wb.finish_async_gemms(0, [](size_t, const int32_t*, int) {}));
+        empty_wb.end_async_pipeline();
+    }
     }
 #endif
 
@@ -790,7 +814,87 @@ void test_gpu_woodbury_cache() {
         gcta_gpu::init(restore_opts);
     }
 
-    std::cout << "[PASS] GPU WoodburyGpuCache Stage-1/Stage-2/overflow/partial-refine parity\n";
+    // 3. Single-thread async double-buffered H2D + multi-tile GEMM pipeline parity (with cols=0 block)
+    {
+        auto q_uk_async = make_wb(/*n=*/133, /*q_rows=*/{256, 99, 85}, /*r_count=*/{0, 0, 47});
+        auto cache_async = gcta_gpu::create_woodbury_gpu_cache(q_uk_async, /*include_lo_refine=*/false);
+        CHECK_TRUE(cache_async && cache_async->valid());
+        const int n = q_uk_async.n;
+        const int max_cols = 45;
+        const int ldG = 192;
+        const std::array<int, 4> blk_cols{45, 0, 29, 45};
+        std::vector<std::vector<int8_t>> blk_g(blk_cols.size());
+        std::vector<std::vector<std::vector<int32_t>>> sync_ref(blk_cols.size());
+        std::vector<std::vector<int>> sync_ldp(blk_cols.size());
+        for (size_t b = 0; b < blk_cols.size(); ++b) {
+            const int cols = blk_cols[b];
+            if (cols <= 0) continue;
+            blk_g[b].assign(static_cast<size_t>(ldG) * cols, 0);
+            for (int c = 0; c < cols; ++c) {
+                for (int s = 0; s < n; ++s) {
+                    blk_g[b][s + static_cast<size_t>(c) * ldG] = static_cast<int8_t>(d_g(rng));
+                }
+            }
+            sync_ref[b].resize(q_uk_async.tiles.size());
+            sync_ldp[b].assign(q_uk_async.tiles.size(), 0);
+            CHECK_TRUE(cache_async->project_snp_block(
+                cols, blk_g[b].data(), ldG,
+                [&](size_t ti, const int32_t* p_host, int ldP) {
+                    sync_ldp[b][ti] = ldP;
+                    sync_ref[b][ti].assign(p_host, p_host + static_cast<size_t>(ldP) * cols);
+                }));
+        }
+
+        CHECK_TRUE(cache_async->begin_async_pipeline(max_cols, ldG));
+        std::array<std::vector<int8_t>, 2> slot_buf{
+            std::vector<int8_t>(static_cast<size_t>(ldG) * max_cols, 0),
+            std::vector<int8_t>(static_cast<size_t>(ldG) * max_cols, 0)
+        };
+        int next_s = 0, prev_s = -1;
+        size_t prev_b = 0;
+        auto check_async_slot = [&](int slot, size_t b_idx) {
+            const int cols = blk_cols[b_idx];
+            int seen = 0;
+            CHECK_TRUE(cache_async->finish_async_gemms(
+                slot, [&](size_t ti, const int32_t* p_host, int ldP) {
+                    ++seen;
+                    CHECK_EQ(ldP, sync_ldp[b_idx][ti]);
+                    const int qr = q_uk_async.tiles[ti].q_rows;
+                    for (int c = 0; c < cols; ++c) {
+                        for (int r = 0; r < qr; ++r) {
+                            CHECK_EQ(p_host[r + static_cast<size_t>(c) * ldP],
+                                     sync_ref[b_idx][ti][r + static_cast<size_t>(c) * ldP]);
+                        }
+                    }
+                }));
+            CHECK_EQ(seen, cols > 0 ? static_cast<int>(q_uk_async.tiles.size()) : 0);
+        };
+        for (size_t b = 0; b < blk_cols.size(); ++b) {
+            const int cur_s = next_s;
+            next_s ^= 1;
+            CHECK_TRUE(cache_async->wait_async_h2d_slot(cur_s));
+            const int cols = blk_cols[b];
+            if (cols > 0) {
+                std::memcpy(slot_buf[static_cast<size_t>(cur_s)].data(),
+                            blk_g[b].data(),
+                            static_cast<size_t>(ldG) * cols);
+            }
+            CHECK_TRUE(cache_async->submit_async_h2d(
+                cur_s, cols, cols > 0 ? slot_buf[static_cast<size_t>(cur_s)].data() : nullptr, ldG));
+            if (prev_s >= 0) {
+                check_async_slot(prev_s, prev_b);
+            }
+            CHECK_TRUE(cache_async->launch_async_gemms(cur_s));
+            prev_s = cur_s;
+            prev_b = b;
+        }
+        if (prev_s >= 0) {
+            check_async_slot(prev_s, prev_b);
+        }
+        cache_async->end_async_pipeline();
+    }
+
+    std::cout << "[PASS] GPU WoodburyGpuCache Stage-1/Stage-2/overflow/partial-refine/async parity\n";
 }
 
 void test_gpu_symm_tile_executor() {

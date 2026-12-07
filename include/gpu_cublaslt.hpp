@@ -225,6 +225,13 @@ public:
     using RefineTileCallback = std::function<void(size_t tile_idx, const int32_t* P_hi, const int32_t* P_lo, int ldP)>;
     bool refine_candidates_batch(int cols, const int8_t* G_sub, int ldG, const RefineTileCallback& on_tile_ready);
 
+    bool begin_async_pipeline(int max_cols, int ldG);
+    void end_async_pipeline() noexcept;
+    bool wait_async_h2d_slot(int slot) noexcept;
+    bool submit_async_h2d(int slot, int cols, const int8_t* G_sub, int ldG) noexcept;
+    bool launch_async_gemms(int slot) noexcept;
+    bool finish_async_gemms(int slot, const TileReadyCallback& on_tile_ready);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

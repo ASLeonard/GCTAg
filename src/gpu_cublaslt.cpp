@@ -1609,7 +1609,48 @@ struct WoodburyGpuCache::Impl {
     HostStagingBuffer<int32_t> p_host[2], p_lo_host[2];
     StreamEventPair            sync;  // stream_a=compute, stream_b=d2h, ev_a=gemm_done, ev_b=d2h_done
 
+    cudaStream_t                         async_h2d_stream = nullptr;
+    cudaEvent_t                          async_ev_h2d[2]{nullptr, nullptr};
+    cudaEvent_t                          async_ev_compute[2]{nullptr, nullptr};
+    std::vector<cudaEvent_t>             async_ev_tile_d2h;
+    DeviceBuffer<int8_t>                 async_g_dev[2];
+    std::vector<HostStagingBuffer<int32_t>> async_p_host;
+    int                                  async_max_cols = 0;
+    int                                  async_ldG = 0;
+    int                                  async_slot_cols[2]{0, 0};
+    bool                                 async_h2d_inflight[2]{false, false};
+    bool                                 async_compute_recorded[2]{false, false};
+    bool                                 async_active = false;
+
+    void release_async_pipeline() noexcept {
+        if (async_h2d_stream) cudaStreamSynchronize(async_h2d_stream);
+        if (sync.stream_a) cudaStreamSynchronize(sync.stream_a);
+        if (sync.stream_b) cudaStreamSynchronize(sync.stream_b);
+        for (int i = 0; i < 2; ++i) {
+            if (async_ev_h2d[i]) { cudaEventDestroy(async_ev_h2d[i]); async_ev_h2d[i] = nullptr; }
+            if (async_ev_compute[i]) { cudaEventDestroy(async_ev_compute[i]); async_ev_compute[i] = nullptr; }
+            async_g_dev[i].reset();
+            async_slot_cols[i] = 0;
+            async_h2d_inflight[i] = false;
+            async_compute_recorded[i] = false;
+        }
+        for (cudaEvent_t& ev : async_ev_tile_d2h) {
+            if (ev) { cudaEventDestroy(ev); ev = nullptr; }
+        }
+        async_ev_tile_d2h.clear();
+        async_p_host.clear();
+        if (async_h2d_stream) {
+            cudaStreamDestroy(async_h2d_stream);
+            async_h2d_stream = nullptr;
+        }
+        async_max_cols = 0;
+        async_ldG = 0;
+        async_active = false;
+        clear_cuda_sticky_error();
+    }
+
     void release_all() noexcept {
+        release_async_pipeline();
         if (sync.stream_a) cudaStreamSynchronize(sync.stream_a);
         if (sync.stream_b) cudaStreamSynchronize(sync.stream_b);
         sync.destroy();
@@ -1835,6 +1876,196 @@ bool WoodburyGpuCache::refine_candidates_batch(int cols, const int8_t* G_sub, in
     std::lock_guard<std::mutex> lk(impl_->exec_mu);
     if (!valid() || !has_lo_refine() || cols <= 0 || !G_sub || ldG < impl_->n_pad64 || (ldG % 16) != 0) return false;
     return impl_->run_double_buffered(cols, G_sub, ldG, true, cb);
+}
+
+bool WoodburyGpuCache::begin_async_pipeline(int max_cols, int ldG) {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lk(impl_->exec_mu);
+    impl_->release_async_pipeline();
+    if (!impl_->valid || max_cols <= 0 || ldG < impl_->n_pad64 || (ldG % 16) != 0 ||
+        impl_->tiles.empty() || impl_->tiles.size() > 16) {
+        return false;
+    }
+
+    const int ldP_max = std::max(calc_wb_ldp(static_cast<int>(impl_->max_q_rows)),
+                                 calc_wb_ldp(static_cast<int>(impl_->max_r_count)));
+    const size_t need_g = static_cast<size_t>(ldG) * static_cast<size_t>(max_cols);
+    const size_t need_p = static_cast<size_t>(ldP_max) * static_cast<size_t>(max_cols);
+    if (impl_->tiles.size() * need_p * sizeof(int32_t) > (4ULL << 30)) {
+        return false;
+    }
+
+    const size_t cur_p_bytes = impl_->p_dev[0].bytes() + impl_->p_dev[1].bytes();
+    const size_t target_p_bytes = 2ULL * need_p * sizeof(int32_t);
+    const size_t add_p_bytes = (target_p_bytes > cur_p_bytes) ? (target_p_bytes - cur_p_bytes) : 0ULL;
+    const size_t target_ov_bytes = (impl_->host_q_bytes > 0) ? impl_->max_q_kn_elems : 0ULL;
+    const size_t add_ov_bytes = (target_ov_bytes > impl_->overflow_q_dev.bytes())
+        ? (target_ov_bytes - impl_->overflow_q_dev.bytes()) : 0ULL;
+    const size_t need_vram = 2ULL * need_g + add_p_bytes + add_ov_bytes + (256ULL << 20);
+    if (need_vram > current_avail_vram_bytes()) {
+        return false;
+    }
+
+    auto fail_init = [&]() noexcept {
+        impl_->release_async_pipeline();
+        return false;
+    };
+
+    if (!impl_->sync.ensure()) return fail_init();
+    if (impl_->host_q_bytes > 0 && !impl_->overflow_q_dev.try_allocate(impl_->max_q_kn_elems)) return fail_init();
+    for (int i = 0; i < 2; ++i) {
+        if (!impl_->p_dev[i].try_allocate(need_p) || !impl_->async_g_dev[i].try_allocate(need_g)) {
+            return fail_init();
+        }
+    }
+    if (!cuda_ok(cudaStreamCreateWithFlags(&impl_->async_h2d_stream, cudaStreamNonBlocking))) {
+        return fail_init();
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (!cuda_ok(cudaEventCreateWithFlags(&impl_->async_ev_h2d[i], cudaEventDisableTiming)) ||
+            !cuda_ok(cudaEventCreateWithFlags(&impl_->async_ev_compute[i], cudaEventDisableTiming))) {
+            return fail_init();
+        }
+    }
+
+    const size_t n_tiles = impl_->tiles.size();
+    impl_->async_ev_tile_d2h.assign(n_tiles, nullptr);
+    impl_->async_p_host = std::vector<HostStagingBuffer<int32_t>>(n_tiles);
+    for (size_t ti = 0; ti < n_tiles; ++ti) {
+        if (!cuda_ok(cudaEventCreateWithFlags(&impl_->async_ev_tile_d2h[ti], cudaEventDisableTiming)) ||
+            !impl_->async_p_host[ti].ensure(need_p)) {
+            return fail_init();
+        }
+    }
+
+    impl_->async_max_cols = max_cols;
+    impl_->async_ldG = ldG;
+    impl_->async_slot_cols[0] = impl_->async_slot_cols[1] = 0;
+    impl_->async_h2d_inflight[0] = impl_->async_h2d_inflight[1] = false;
+    impl_->async_compute_recorded[0] = impl_->async_compute_recorded[1] = false;
+    impl_->async_active = true;
+    return true;
+}
+
+void WoodburyGpuCache::end_async_pipeline() noexcept {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->exec_mu);
+    impl_->release_async_pipeline();
+}
+
+bool WoodburyGpuCache::wait_async_h2d_slot(int slot) noexcept {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lk(impl_->exec_mu);
+    if (!impl_->async_active || (slot != 0 && slot != 1)) return false;
+    if (impl_->async_h2d_inflight[slot]) {
+        if (!cuda_ok(cudaEventSynchronize(impl_->async_ev_h2d[slot]))) {
+            clear_cuda_sticky_error();
+            return false;
+        }
+        impl_->async_h2d_inflight[slot] = false;
+    }
+    return true;
+}
+
+bool WoodburyGpuCache::submit_async_h2d(int slot, int cols, const int8_t* G_sub, int ldG) noexcept {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lk(impl_->exec_mu);
+    if (!impl_->async_active || (slot != 0 && slot != 1) ||
+        cols < 0 || cols > impl_->async_max_cols || ldG != impl_->async_ldG) {
+        return false;
+    }
+    if (cols == 0) {
+        impl_->async_slot_cols[slot] = 0;
+        impl_->async_h2d_inflight[slot] = false;
+        return true;
+    }
+    if (!G_sub) return false;
+    if (impl_->async_compute_recorded[slot] &&
+        !cuda_ok(cudaStreamWaitEvent(impl_->async_h2d_stream, impl_->async_ev_compute[slot], 0))) {
+        clear_cuda_sticky_error();
+        return false;
+    }
+    if (!cuda_ok(cudaMemcpyAsync(impl_->async_g_dev[slot].data(), G_sub,
+                                 static_cast<size_t>(ldG) * static_cast<size_t>(cols),
+                                 cudaMemcpyHostToDevice, impl_->async_h2d_stream)) ||
+        !cuda_ok(cudaEventRecord(impl_->async_ev_h2d[slot], impl_->async_h2d_stream))) {
+        clear_cuda_sticky_error();
+        return false;
+    }
+    impl_->async_slot_cols[slot] = cols;
+    impl_->async_h2d_inflight[slot] = true;
+    return true;
+}
+
+bool WoodburyGpuCache::launch_async_gemms(int slot) noexcept {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lk(impl_->exec_mu);
+    if (!impl_->async_active || (slot != 0 && slot != 1)) return false;
+    const int cols = impl_->async_slot_cols[slot];
+    if (cols <= 0) return true;
+
+    auto& sy = impl_->sync;
+    if (!cuda_ok(cudaStreamWaitEvent(sy.stream_a, impl_->async_ev_h2d[slot], 0))) {
+        clear_cuda_sticky_error();
+        return false;
+    }
+
+    const size_t n_tiles = impl_->tiles.size();
+    for (size_t ti = 0; ti < n_tiles; ++ti) {
+        const auto& tile = impl_->tiles[ti];
+        const int p_slot = static_cast<int>(ti & 1ULL);
+        const int out_rows = tile.q_rows;
+        const int ldP = calc_wb_ldp(out_rows);
+        const size_t p_bytes = static_cast<size_t>(ldP) * static_cast<size_t>(cols) * sizeof(int32_t);
+
+        if (ti >= 2 && !cuda_ok(cudaStreamWaitEvent(sy.stream_a, impl_->async_ev_tile_d2h[ti - 2], 0))) {
+            clear_cuda_sticky_error();
+            return false;
+        }
+        const int8_t* const Q_hi = impl_->resolve_q_dev(tile.Q_kn_dev, tile.Q_kn_host, tile.qr_pad4);
+        if (!Q_hi ||
+            !gemm_s8s8s32_tn_dev_impl(out_rows, cols, impl_->n_pad64, Q_hi, impl_->n_pad64,
+                                     impl_->async_g_dev[slot].data(), impl_->async_ldG,
+                                     0, impl_->p_dev[p_slot].data(), ldP, sy.stream_a) ||
+            !cuda_ok(cudaEventRecord(sy.ev_a[p_slot], sy.stream_a)) ||
+            !cuda_ok(cudaStreamWaitEvent(sy.stream_b, sy.ev_a[p_slot], 0)) ||
+            !cuda_ok(cudaMemcpyAsync(impl_->async_p_host[ti].data(), impl_->p_dev[p_slot].data(),
+                                     p_bytes, cudaMemcpyDeviceToHost, sy.stream_b)) ||
+            !cuda_ok(cudaEventRecord(impl_->async_ev_tile_d2h[ti], sy.stream_b))) {
+            clear_cuda_sticky_error();
+            return false;
+        }
+    }
+
+    if (!cuda_ok(cudaEventRecord(impl_->async_ev_compute[slot], sy.stream_a))) {
+        clear_cuda_sticky_error();
+        return false;
+    }
+    impl_->async_compute_recorded[slot] = true;
+    return true;
+}
+
+bool WoodburyGpuCache::finish_async_gemms(int slot, const TileReadyCallback& cb) {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lk(impl_->exec_mu);
+    if (!impl_->async_active || (slot != 0 && slot != 1)) return false;
+    const int cols = impl_->async_slot_cols[slot];
+    if (cols <= 0) {
+        impl_->async_h2d_inflight[slot] = false;
+        return true;
+    }
+
+    const size_t n_tiles = impl_->tiles.size();
+    for (size_t ti = 0; ti < n_tiles; ++ti) {
+        if (!cuda_ok(cudaEventSynchronize(impl_->async_ev_tile_d2h[ti]))) {
+            clear_cuda_sticky_error();
+            return false;
+        }
+        impl_->async_h2d_inflight[slot] = false;
+        const int ldP = calc_wb_ldp(impl_->tiles[ti].q_rows);
+        cb(ti, impl_->async_p_host[ti].data(), ldP);
+    }
+    return true;
 }
 
 std::shared_ptr<WoodburyGpuCache> create_woodbury_gpu_cache(const QuantizedWoodburyUk& q_uk, bool include_lo_refine) {
@@ -2635,8 +2866,11 @@ void bench_int8_heuristics() {
         {"Stage1_H4096_K4096",  75008,  4096,   4096},
         {"Stage1_H4096_K16384", 75008,  4096,  16384},
         {"Stage1_H8192_K8192",  75008,  8192,   8192},
+        {"Stage1_H8192_K16304", 75008,  8192,  16304},
+        {"Stage1_H8192_K16320", 75008,  8192,  16320},
         {"Stage1_H8192_K16384", 75008,  8192,  16384},
         {"Stage4_B17408",        6672, 17408, 150000},
+        {"Stage4_B17408_pad64",  6672, 17408, 150016},
         {"Stage4_B34816",        6672, 34816, 150000},
     };
     const size_t ws_caps[] = {32ULL << 20, 128ULL << 20};
@@ -2821,6 +3055,12 @@ size_t WoodburyGpuCache::max_tile_q_rows() const noexcept { return 0; }
 bool WoodburyGpuCache::build(const QuantizedWoodburyUk&, bool) { return false; }
 bool WoodburyGpuCache::project_snp_block(int, const int8_t*, int, const TileReadyCallback&) { return false; }
 bool WoodburyGpuCache::refine_candidates_batch(int, const int8_t*, int, const RefineTileCallback&) { return false; }
+bool WoodburyGpuCache::begin_async_pipeline(int, int) { return false; }
+void WoodburyGpuCache::end_async_pipeline() noexcept {}
+bool WoodburyGpuCache::wait_async_h2d_slot(int) noexcept { return false; }
+bool WoodburyGpuCache::submit_async_h2d(int, int, const int8_t*, int) noexcept { return false; }
+bool WoodburyGpuCache::launch_async_gemms(int) noexcept { return false; }
+bool WoodburyGpuCache::finish_async_gemms(int, const TileReadyCallback&) { return false; }
 std::shared_ptr<WoodburyGpuCache> create_woodbury_gpu_cache(const QuantizedWoodburyUk&, bool) { return nullptr; }
 
 struct CholeskyQrGpuSession::Impl {};

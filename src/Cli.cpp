@@ -134,6 +134,60 @@ void add_global_options(CLI::App* app, GlobalOptions& global) {
            [&global]() { global.verbose = true; },
            "Report peak memory usage at exit (Linux)")
         ->group("General");
+
+    app->add_flag_callback(
+           "--gpu",
+           [&global]() {
+               if (global.gpu_mode.has_value() && *global.gpu_mode == GpuCliMode::Off) {
+                   throw CLI::ValidationError("--gpu", "Conflicting --gpu and --no-gpu specified.");
+               }
+               global.gpu_mode = GpuCliMode::On;
+           },
+           "Require CUDA/cuBLASLt GPU acceleration (default: auto-detect when built with CUDA)")
+        ->group("General");
+
+    app->add_flag_callback(
+           "--no-gpu",
+           [&global]() {
+               if (global.gpu_mode.has_value() && *global.gpu_mode == GpuCliMode::On) {
+                   throw CLI::ValidationError("--no-gpu", "Conflicting --gpu and --no-gpu specified.");
+               }
+               global.gpu_mode = GpuCliMode::Off;
+           },
+           "Disable GPU acceleration and use CPU BLAS only")
+        ->group("General");
+
+    app->add_option_function<int>(
+           "--gpu-device",
+           [&global](const int& val) {
+               if (global.gpu_device.has_value() && *global.gpu_device != val) {
+                   throw CLI::ValidationError("--gpu-device",
+                                              "Conflicting --gpu-device values specified (" +
+                                                  std::to_string(*global.gpu_device) + " vs " + std::to_string(val) +
+                                                  ").");
+               }
+               global.gpu_device = val;
+           },
+           "CUDA device index to use (default: 0)")
+        ->check(CLI::NonNegativeNumber)
+        ->group("General");
+
+    app->add_option_function<double>(
+           "--gpu-vram-gb",
+           [&global](const double& val) {
+               if (!std::isfinite(val) || val <= 0.0) {
+                   throw CLI::ValidationError("--gpu-vram-gb",
+                                              "must be a finite positive number (GiB).");
+               }
+               if (global.gpu_vram_gb.has_value() && *global.gpu_vram_gb != val) {
+                   throw CLI::ValidationError("--gpu-vram-gb",
+                                              "Conflicting --gpu-vram-gb values specified.");
+               }
+               global.gpu_vram_gb = val;
+           },
+           "Cap usable GPU VRAM in GiB (default: auto from cudaMemGetInfo)")
+        ->check(CLI::PositiveNumber)
+        ->group("General");
 }
 
 bool has_geno_source(const GenoInputOptions& g) {
@@ -398,6 +452,9 @@ RemlGroups add_reml_options(CLI::App* sub, RemlOptions& r, bool add_subcmd_level
                    r.trace_hutchpp_fixed_probes,
                    "Reuse fixed Hutch++ probes across REML iterations")
         ->needs(o_hutch)->group(g_reml);
+    reml->add_option("--reml-pcg", r.reml_pcg,
+                     "Exact Woodbury-preconditioned PCG + SLQ/trace AI-REML with preconditioner rank k_pc")
+        ->expected(0, 1)->default_str("2000")->check(CLI::Range(10, 1000000))->needs(o_grm)->group(g_reml);
     reml->add_option("--seed", r.seed, "Random seed for rSVD / Hutch++")->group(g_reml);
 
     // Woodbury options
@@ -489,6 +546,80 @@ RemlGroups add_reml_options(CLI::App* sub, RemlOptions& r, bool add_subcmd_level
     reml->add_flag("--reml-standalone", r.reml_standalone,
                    "Write full standalone .reml instead of thin TREF reference on --woodbury-reuse")
         ->group(g_wb);
+
+    // Hidden developer tuning flags (work on both REML and Woodbury reuse paths)
+    reml->add_flag("--reml-profile", r.reml_profile,
+                   "Dev: Log detailed sub-phase timing and counter breakdown for reml")
+        ->group("");
+    reml->add_option("--reml-matvec-band-rows", r.reml_matvec_band_rows,
+                     "Dev: Row-band height H for strip-coalesced PackedGrmFp16 matvec (0 = auto)")
+        ->check(CLI::NonNegativeNumber)
+        ->group("");
+    reml->add_option("--reml-matvec-col-chunk", r.reml_matvec_col_chunk,
+                     "Dev: Off-diagonal column chunk width C for PackedGrmFp16 matvec (0 = auto)")
+        ->check(CLI::NonNegativeNumber)
+        ->group("");
+    reml->add_option("--reml-qr-power-passes", r.reml_qr_power_passes,
+                     "Dev: CholeskyQR passes on intermediate rSVD power iterations (0 = auto, 1 or 2)")
+        ->check(CLI::Range(0, 2))
+        ->group("");
+    reml->add_flag("--reml-eigh-fp32,!--no-reml-eigh-fp32", r.reml_eigh_fp32,
+                   "Dev: Use float32 ssyevd instead of double dsyevd on Rayleigh-Ritz Gram (auto-enabled under --fast for k>=1024)")
+        ->group("");
+    reml->add_option("--reml-eigh-threads", r.reml_eigh_threads,
+                     "Dev: Cap worker threads during Rayleigh-Ritz symmetric eigensolve (0 = all)")
+        ->check(CLI::NonNegativeNumber)
+        ->group("");
+    reml->add_option("--reml-io-slot-mb", r.reml_io_slot_mb,
+                     "Dev: Async I/O slot size in MiB for GRM load and TUN3 save/reuse")
+        ->check(CLI::PositiveNumber)
+        ->group("");
+    reml->add_option("--grm-read-threads", r.grm_read_threads,
+                     "Dev: Number of O_DIRECT reader threads for chunked GRM streaming (0 = auto)")
+        ->check(CLI::Range(0, 16))
+        ->group("");
+    reml->add_option("--grm-read-mode", r.grm_read_mode,
+                     "Dev: Chunked GRM I/O mode {auto,buffered,direct}")
+        ->transform(make_enum_transformer<GrmReadMode>(
+            {{"auto", GrmReadMode::Auto},
+             {"buffered", GrmReadMode::Buffered},
+             {"direct", GrmReadMode::Direct}},
+            "{auto,buffered,direct}",
+            /*allow_numeric=*/false))
+        ->group("");
+    reml->add_option("--reml-reuse-stream", r.reml_reuse_stream,
+                     "Dev: Zero-Uk streaming TREF reuse policy {auto,off,on}")
+        ->transform(make_enum_transformer<RemlReuseStream>(
+            {{"auto", RemlReuseStream::Auto},
+             {"off", RemlReuseStream::Off},
+             {"on", RemlReuseStream::On}},
+            "RemlReuseStream", /*allow_numeric=*/false))
+        ->group("");
+    reml->add_option("--reml-woodbury-solver", r.reml_woodbury_solver,
+                     "Dev: Woodbury REML solver: auto (default: eigh), eigh, or cholesky (unrotated, opt-in)")
+        ->transform(make_enum_transformer<RemlWoodburySolver>(
+            {{"auto", RemlWoodburySolver::Auto},
+             {"cholesky", RemlWoodburySolver::Cholesky},
+             {"eigh", RemlWoodburySolver::Eigh}},
+            "{auto,cholesky,eigh}"))
+        ->group("");
+    reml->add_option("--reml-qr-mode", r.reml_qr_mode,
+                     "Dev: CholeskyQR mode {auto,sketched,standard} (auto defaults to standard; sketched is opt-in)")
+        ->transform(make_enum_transformer<RemlQrMode>(
+            {{"auto", RemlQrMode::Auto},
+             {"sketched", RemlQrMode::Sketched},
+             {"standard", RemlQrMode::Standard}},
+            "{auto,sketched,standard}",
+            /*allow_numeric=*/false))
+        ->group("");
+    reml->add_option("--reml-svd-filter", r.reml_svd_filter,
+                     "Dev: rSVD subspace filter {power,chebyshev}")
+        ->transform(make_enum_transformer<RemlSvdFilter>(
+            {{"power", RemlSvdFilter::Power},
+             {"chebyshev", RemlSvdFilter::Chebyshev}},
+            "{power,chebyshev}",
+            /*allow_numeric=*/false))
+        ->group("");
 
     const std::vector<CLI::Option*> wb_tuning_opts = {
         o_wb_mp_margin, o_wb_mp_confirm, o_wb_eig_mass, o_wb_eig_k_buffer,
@@ -583,6 +714,14 @@ std::string format_version_string() {
     oss << " (" << GCTA_BLAS_VERSION_STR << ")";
 #endif
 #endif
+#ifdef GCTA_USE_CUDA
+    oss << "\nCUDA / cuBLASLt: ON";
+#ifdef GCTA_CUDA_VERSION_STR
+    oss << " (" << GCTA_CUDA_VERSION_STR << ")";
+#endif
+#else
+    oss << "\nCUDA / cuBLASLt: OFF";
+#endif
     return oss.str();
 }
 
@@ -656,7 +795,7 @@ int parse_cli(int argc, char** argv, ParsedCli& out) {
                          "Soft memory budget (GB) for automatic single-call GRM tiling")
         ->check(CLI::PositiveNumber)->type_name("GB")->group("GRM Build");
     grm_make->add_option("--n-markers,--nMarkers", grm_make_opts.n_markers,
-                         "Markers per BLAS block (default: 1024)")
+                         "Markers per BLAS block (default: auto for BED VanRaden, 1024 otherwise)")
         ->check(CLI::PositiveNumber)->group("GRM Build");
     auto* gm_sparse = grm_make->add_option("--sparse-cutoff", grm_make_opts.sparse_cutoff,
                          "Emit sparse GRM entries above cutoff [default: 0.05]")
@@ -668,7 +807,58 @@ int parse_cli(int argc, char** argv, ParsedCli& out) {
     grm_make->add_flag("--fast", grm_make_opts.fast,
                        "Hyperscale fast preset: VanRaden INT8 (--alg 1) + native FP16 GRM (--grm-fp16)")
         ->group("GRM Build");
+    grm_make->add_flag("--impute-mean,--grm-impute-mean", grm_make_opts.impute_mean,
+                       "Mean-impute missing genotypes in INT8 VanRaden GRM (keeps 4 B/elem int32 path; omits .grm.N.bin for .grm.f16)")
+        ->group("GRM Build");
     gm_fp16->excludes(gm_sparse, gm_part);
+
+    // Hidden developer tuning options (omitted from --help via group(""))
+    const CLI::Validator mult_of_64_validator(
+        [](const std::string& input) -> std::string {
+            try {
+                size_t idx = 0;
+                const long long v = std::stoll(input, &idx, 10);
+                if (idx != input.size() || v <= 0 || (v % 64) != 0) {
+                    return "Value must be a positive multiple of 64";
+                }
+            } catch (...) {
+                return "Value must be a positive multiple of 64";
+            }
+            return {};
+        },
+        "POSITIVE_MULT_64");
+    grm_make->add_option("--grm-strip-rows", grm_make_opts.strip_rows,
+                         "Dev: GRM strip height in rows (multiple of 64)")
+        ->check(CLI::PositiveNumber)->check(mult_of_64_validator)->group("");
+    grm_make->add_option("--grm-layout", grm_make_opts.strip_layout,
+                         "Dev: GRM accumulator strip layout {rowmajor,colmajor}")
+        ->transform(make_enum_transformer<GrmStripLayout>(
+            {{"colmajor", GrmStripLayout::ColMajor}, {"rowmajor", GrmStripLayout::RowMajor}},
+            "{rowmajor,colmajor}",
+            /*allow_numeric=*/false))
+        ->group("");
+    grm_make->add_option("--grm-gemm-col-chunk", grm_make_opts.gemm_col_chunk,
+                         "Dev: Max columns per off-diagonal strip GEMM call (0 = unchunked)")
+        ->check(CLI::NonNegativeNumber)->group("");
+    grm_make->add_option("--grm-diag-mode", grm_make_opts.diag_mode,
+                         "Dev: Strip diagonal accumulation mode {fused,syrk}")
+        ->transform(make_enum_transformer<GrmDiagMode>(
+            {{"syrk", GrmDiagMode::Syrk}, {"fused", GrmDiagMode::Fused}},
+            "{fused,syrk}",
+            /*allow_numeric=*/false))
+        ->group("");
+    grm_make->add_option("--grm-diag-block", grm_make_opts.diag_block,
+                         "Dev: SYRK diagonal sub-block size")
+        ->check(CLI::PositiveNumber)->group("");
+    grm_make->add_option("--grm-io-slot-mb", grm_make_opts.io_slot_mb,
+                         "Dev: AsyncSeqWriter output slot size in MiB")
+        ->check(CLI::PositiveNumber)->group("");
+    grm_make->add_flag("--grm-legacy-engine", grm_make_opts.legacy_engine,
+                       "Dev: Bypass clean-room BED INT8 engine and use legacy GRM::processMakeGRM")
+        ->group("");
+    grm_make->add_flag("--grm-profile", grm_make_opts.profile,
+                       "Dev: Log detailed phase timing breakdown for grm make")
+        ->group("");
     grm_make->callback([&out, &grm_make_opts, gm_alg]() {
         grm_make_opts.alg_explicit = (gm_alg->count() > 0);
         if (grm_make_opts.fast) {
@@ -684,6 +874,25 @@ int parse_cli(int argc, char** argv, ParsedCli& out) {
         }
         if (grm_make_opts.grm_fp16 && grm_make_opts.part.has_value()) {
             throw CLI::ValidationError("--grm-fp16", "cannot be combined with --part (use --tile-budget instead).");
+        }
+        if (grm_make_opts.impute_mean) {
+            if (grm_make_opts.dominance || grm_make_opts.homogametic) {
+                throw CLI::ValidationError("--impute-mean", "is only supported for autosomal additive VanRaden GRM (--alg 1 or --fast).");
+            }
+            if (grm_make_opts.alg != GrmAlg::VanRaden) {
+                throw CLI::ValidationError("--impute-mean", "requires --alg 1 (vanraden) or --fast.");
+            }
+            if (grm_make_opts.legacy_engine) {
+                throw CLI::ValidationError("--impute-mean", "cannot be combined with --grm-legacy-engine.");
+            }
+            if (grm_make_opts.geno.bfile.empty() && grm_make_opts.geno.mbfile.empty() &&
+                grm_make_opts.geno.pfile.empty() && grm_make_opts.geno.bpfile.empty() &&
+                grm_make_opts.geno.mpfile.empty() && grm_make_opts.geno.mbpfile.empty()) {
+                throw CLI::ValidationError("--impute-mean", "requires PLINK1 BED or hardcall PLINK2 PGEN input.");
+            }
+            if (!grm_make_opts.geno.update_freq.empty()) {
+                throw CLI::ValidationError("--impute-mean", "cannot be combined with --update-freq.");
+            }
         }
         out.command = std::move(grm_make_opts);
     });
@@ -865,6 +1074,53 @@ int parse_cli(int argc, char** argv, ParsedCli& out) {
     pca_cmd->add_option("--remove", pca_opts.remove, "Exclude sample IDs listed in file")
         ->check(CLI::ExistingFile)->group("Sample Filtering");
     pca_cmd->add_option("--seed", pca_opts.seed, "Random seed for rSVD")->group("PCA");
+    // Hidden developer tuning flags
+    pca_cmd->add_flag("--pca-profile", pca_opts.pca_profile,
+                      "Dev: Log detailed phase timing breakdown for pca")
+        ->group("");
+    pca_cmd->add_option("--pca-matvec-mode", pca_opts.pca_matvec_mode,
+                        "Dev: Packed FP16 matvec mode {auto,fused,tiled}")
+        ->transform(make_enum_transformer<PcaMatvecMode>(
+            {{"auto", PcaMatvecMode::Auto},
+             {"fused", PcaMatvecMode::Fused},
+             {"tiled", PcaMatvecMode::Tiled}},
+            "{auto,fused,tiled}",
+            /*allow_numeric=*/false))
+        ->group("");
+    pca_cmd->add_option("--pca-fused-max-k", pca_opts.pca_fused_max_k,
+                        "Dev: Max X width for auto fused FP16 matvec")
+        ->check(CLI::NonNegativeNumber)->group("");
+    pca_cmd->add_option("--pca-j-block", pca_opts.pca_j_block,
+                        "Dev: Column slab size JB inside fused FP16 matvec")
+        ->check(CLI::PositiveNumber)->group("");
+    pca_cmd->add_option("--pca-load-mode", pca_opts.pca_load_mode,
+                        "Dev: Packed FP16 GRM loader mode {auto,direct,async}")
+        ->transform(make_enum_transformer<PcaLoadMode>(
+            {{"auto", PcaLoadMode::Auto},
+             {"direct", PcaLoadMode::Direct},
+             {"async", PcaLoadMode::Async}},
+            "{auto,direct,async}",
+            /*allow_numeric=*/false))
+        ->group("");
+    pca_cmd->add_option("--pca-io-slot-mb", pca_opts.pca_io_slot_mb,
+                        "Dev: GRM reader slot/read chunk size in MiB (0 = default)")
+        ->check(CLI::NonNegativeNumber)->group("");
+    pca_cmd->add_option("--pca-tile-size", pca_opts.pca_tile_size,
+                        "Dev: Override tiled symmetric matvec block size (0 = default)")
+        ->check(CLI::NonNegativeNumber)->group("");
+    pca_cmd->add_option("--grm-read-threads", pca_opts.grm_read_threads,
+                        "Dev: Number of O_DIRECT reader threads for chunked GRM streaming (0 = auto)")
+        ->check(CLI::Range(0, 16))
+        ->group("");
+    pca_cmd->add_option("--grm-read-mode", pca_opts.grm_read_mode,
+                        "Dev: Chunked GRM I/O mode {auto,buffered,direct}")
+        ->transform(make_enum_transformer<GrmReadMode>(
+            {{"auto", GrmReadMode::Auto},
+             {"buffered", GrmReadMode::Buffered},
+             {"direct", GrmReadMode::Direct}},
+            "{auto,buffered,direct}",
+            /*allow_numeric=*/false))
+        ->group("");
     pca_cmd->callback([&out, &pca_opts]() { out.command = std::move(pca_opts); });
 
     // ------------------------------------------------------------------
@@ -909,7 +1165,7 @@ int parse_cli(int argc, char** argv, ParsedCli& out) {
                          "Override basis .reml file path referenced by a thin TREF .reml")
         ->check(CLI::ExistingFile)->group("GRM / Model Source");
     mlma_cmd->add_flag("--fast", mlma_opts.fast,
-                       "Hyperscale fast preset: FP16 GRM + Woodbury MP + --fast-mlma 2slice")
+                       "Hyperscale fast preset: FP16 GRM + Woodbury MP + --fast-mlma adaptive")
         ->group(g_assoc);
 
     auto* mlma_save = mlma_cmd->add_flag("--save-reml", mlma_opts.save_reml,
@@ -919,13 +1175,14 @@ int parse_cli(int argc, char** argv, ParsedCli& out) {
                                              "Genotype streaming memory budget in GB (optional)")
                             ->check(CLI::PositiveNumber)->type_name("GB")->group(g_assoc);
     auto* mlma_fast = mlma_cmd->add_option("--fast-mlma", mlma_opts.fast_mlma,
-                                           "Quantized Woodbury association mode: 2slice, hybrid, or 1slice [default: 2slice]")
-                          ->expected(0, 1)->default_str("2slice")
+                                           "Quantized Woodbury association mode: adaptive, 2slice, hybrid, or 1slice [default: adaptive]")
+                          ->expected(0, 1)->default_str("adaptive")
                           ->transform(make_enum_transformer<FastMlmaMode>(
                               {{"2slice", FastMlmaMode::Slice2},
                                {"hybrid", FastMlmaMode::Hybrid},
-                               {"1slice", FastMlmaMode::Slice1}},
-                              "{2slice,hybrid,1slice}"))
+                               {"1slice", FastMlmaMode::Slice1},
+                               {"adaptive", FastMlmaMode::Adaptive}},
+                              "{adaptive,2slice,hybrid,1slice}"))
                           ->type_name("MODE")->group(g_assoc);
     auto* mlma_model = mlma_cmd->add_option("--model", mlma_opts.model,
                                             "Genotype coding model: additive (default), nonadditive, or dominance")
@@ -940,6 +1197,47 @@ int parse_cli(int argc, char** argv, ParsedCli& out) {
     mlma_cmd->add_flag("--no-preadj-covar,--mlma-no-preadj-covar", mlma_opts.no_preadj_covar,
                        "Disable covariate pre-adjustment (currently unsupported in V2 MLMA)")
         ->group(g_assoc);
+
+    // Hidden developer tuning flags
+    mlma_cmd->add_flag("--mlma-profile", mlma_opts.mlma_profile,
+                       "Dev: Log detailed phase timing breakdown for mlma")
+        ->group("");
+    mlma_cmd->add_option("--mlma-p-budget-mb", mlma_opts.mlma_p_budget_mb,
+                         "Dev: Persistent P_i32 tile buffer budget in MiB for quantized fast-mlma (0 = auto)")
+        ->check(CLI::NonNegativeNumber)
+        ->group("");
+    mlma_cmd->add_option("--mlma-q-rows", mlma_opts.mlma_q_rows,
+                         "Dev: Max sample rows per quantized Q tile for 2slice/1slice/hybrid (0 = auto)")
+        ->check(CLI::Range(0, 1048576))
+        ->group("");
+    mlma_cmd->add_option("--mlma-snp-tile", mlma_opts.mlma_snp_tile,
+                         "Dev: Override SNP sub-tile width in fast_i8 (0 = auto from P budget)")
+        ->check(CLI::NonNegativeNumber)
+        ->group("");
+    mlma_cmd->add_option("--mlma-reorder-q", mlma_opts.mlma_reorder_q,
+                         "Dev: AOCL Q reorder policy {auto,off,on}")
+        ->transform(make_enum_transformer<MlmaReorderQ>(
+            {{"auto", MlmaReorderQ::Auto},
+             {"off", MlmaReorderQ::Off},
+             {"on", MlmaReorderQ::On}},
+            "MlmaReorderQ", /*allow_numeric=*/false))
+        ->group("");
+    mlma_cmd->add_option("--mlma-block-size", mlma_opts.mlma_block_size,
+                         "Dev: Override SNP streaming block size (0 = auto)")
+        ->check(CLI::NonNegativeNumber)
+        ->group("");
+    mlma_cmd->add_option("--mlma-sample-tile", mlma_opts.mlma_sample_tile,
+                         "Dev: Sample tile size for std_i8 GEMM/UKX path")
+        ->check(CLI::PositiveNumber)
+        ->group("");
+    mlma_cmd->add_option("--mlma-ukx-budget-mb", mlma_opts.mlma_ukx_budget_mb,
+                         "Dev: Scratch budget in MiB for std_i8 UKX output panel")
+        ->check(CLI::PositiveNumber)
+        ->group("");
+    mlma_cmd->add_option("--mlma-tun3-slot-mb", mlma_opts.mlma_tun3_slot_mb,
+                         "Dev: Pre-allocated double-buffer slot size in MiB for TUN3 loading")
+        ->check(CLI::PositiveNumber)
+        ->group("");
 
     mlma_load->excludes(mlma_save);
     mlma_save->excludes(mlma_fast, mlma_budget, mlma_model, mlma_logp);
@@ -1014,6 +1312,15 @@ int parse_cli(int argc, char** argv, ParsedCli& out) {
             }
         }
         return rc != 0 ? rc : 1;
+    }
+
+    if (out.global.gpu_mode.has_value() && *out.global.gpu_mode == GpuCliMode::Off) {
+        if (out.global.gpu_device.has_value()) {
+            std::cerr << "Warning: --gpu-device ignored because --no-gpu was specified.\n";
+        }
+        if (out.global.gpu_vram_gb.has_value()) {
+            std::cerr << "Warning: --gpu-vram-gb ignored because --no-gpu was specified.\n";
+        }
     }
 
     return 0;

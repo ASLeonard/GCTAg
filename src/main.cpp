@@ -23,6 +23,7 @@
 #include "MLMA.h"
 #include "PCA_stream.h"
 #include "config.h"
+#include "gpu_cublaslt.hpp"
 #include "main/option.h"
 #include "mem.hpp"
 #include "utils.hpp"
@@ -72,6 +73,15 @@ void out_ver(bool flag_outFile) {
         blas_line += std::string(" (") + GCTA_BLAS_VERSION_STR + ")";
 #endif
         log(0, blas_line, "");
+    }
+#endif
+#ifdef GCTA_USE_CUDA
+    {
+        std::string cuda_line = "* CUDA / cuBLASLt: ON";
+#ifdef GCTA_CUDA_VERSION_STR
+        cuda_line += std::string(" (") + GCTA_CUDA_VERSION_STR + ")";
+#endif
+        log(0, cuda_line, "");
     }
 #endif
     log(0, "* GCTA: (C) 2010-present, Yang Lab, Westlake University", "");
@@ -268,6 +278,43 @@ int main(int argc, char* argv[]) {
         LOGGER.i(0, "The program will be running with up to " + to_string(thread_num) + " threads.");
     }
 
+    {
+        gcta_gpu::GpuInitOptions gpu_opts;
+        if (parsed.global.gpu_mode.has_value()) {
+            switch (*parsed.global.gpu_mode) {
+                case gcta_cli::GpuCliMode::Auto: gpu_opts.mode = gcta_gpu::GpuMode::Auto; break;
+                case gcta_cli::GpuCliMode::On:   gpu_opts.mode = gcta_gpu::GpuMode::ForceOn; break;
+                case gcta_cli::GpuCliMode::Off:  gpu_opts.mode = gcta_gpu::GpuMode::Off; break;
+            }
+        }
+        if (parsed.global.gpu_device.has_value()) {
+            gpu_opts.device_id = *parsed.global.gpu_device;
+        }
+        if (parsed.global.gpu_vram_gb.has_value()) {
+            gpu_opts.vram_limit_gb = *parsed.global.gpu_vram_gb;
+        }
+        try {
+            gcta_gpu::init(gpu_opts);
+        } catch (const std::exception& e) {
+            LOGGER.e(0, std::string("GPU initialization failed: ") + e.what());
+        }
+        if (gcta_gpu::is_active()) {
+            LOGGER.i(0, "CUDA acceleration enabled: " + gcta_gpu::device_summary_string());
+        } else if (gpu_opts.mode == gcta_gpu::GpuMode::Off) {
+            LOGGER.i(0, "CUDA acceleration disabled (--no-gpu); using CPU BLAS.");
+        } else {
+#ifdef GCTA_USE_CUDA
+            const char* env_gpu = std::getenv("GCTA_GPU");
+            const std::string_view env_sv = env_gpu ? std::string_view(env_gpu) : std::string_view{};
+            if (env_sv == "0" || env_sv == "off" || env_sv == "OFF") {
+                LOGGER.i(0, "CUDA acceleration disabled ($GCTA_GPU=" + std::string(env_sv) + "); using CPU BLAS.");
+            } else {
+                LOGGER.i(0, "CUDA acceleration inactive (no compatible GPU >= SM 7.0); using CPU BLAS.");
+            }
+#endif
+        }
+    }
+
     std::visit(overloaded{
         [](std::monostate) {},
         [](const gcta_cli::HelpOrVersion&) {},
@@ -304,5 +351,6 @@ int main(int argc, char* argv[]) {
 #endif
 
     LOGGER << "Overall computational time: " << time_str << "." << std::endl;
+    gcta_gpu::shutdown();
     return EXIT_SUCCESS;
 }

@@ -9,7 +9,14 @@
 #include <limits>
 #include <type_traits>
 #include <vector>
+#if defined(__unix__) || defined(__APPLE__)
+  #include <dlfcn.h>
+#endif
+#ifdef _OPENMP
+  #include <omp.h>
+#endif
 #include "Logger.h"
+#include "gpu_cublaslt.hpp"
 
 #if defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC)) || defined(__amd64)
   #define GCTA_CPU_x86 1
@@ -20,6 +27,7 @@
 
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
   #define GCTA_CPU_ARM 1
+  #include <arm_neon.h>
 #else
   #define GCTA_CPU_ARM 0
 #endif
@@ -82,6 +90,35 @@ inline int gcta_dpotri(gcta_blas_int n, double* a, gcta_blas_int lda, char uplo 
 #else
     // MKL, OpenBLAS, and AOCL all provide the LAPACKE C interface.
     return static_cast<int>(LAPACKE_dpotri(LAPACK_COL_MAJOR, uplo, n, a, lda));
+#endif
+}
+
+// Portable dtrtri: in-place inversion of a triangular matrix
+// (defaults to upper triangle, non-unit diagonal, column-major).
+// Returns 0 on success, non-zero on failure.
+inline int gcta_dtrtri(gcta_blas_int n, double* a, gcta_blas_int lda, char uplo = 'U', char diag = 'N') {
+#if defined(GCTA_USE_ACCELERATE)
+    gcta_blas_int info = 0;
+    dtrtri_(&uplo, &diag, &n, a, &lda, &info);
+    return static_cast<int>(info);
+#else
+    return static_cast<int>(LAPACKE_dtrtri(LAPACK_COL_MAJOR, uplo, diag, n, a, lda));
+#endif
+}
+
+// Portable dpstrf: Cholesky factorization with complete pivoting of a symmetric
+// positive semidefinite matrix (P^T A P = U^T U when uplo='U', piv is 1-based).
+// Returns 0 if full rank, >0 if stopped at rank < n (valid rank-`rank` factor), <0 on bad arg.
+inline int gcta_dpstrf(gcta_blas_int n, double* a, gcta_blas_int lda,
+                       gcta_blas_int* piv, gcta_blas_int* rank,
+                       double tol = -1.0, char uplo = 'U') {
+#if defined(GCTA_USE_ACCELERATE)
+    gcta_blas_int info = 0;
+    std::vector<double> work(static_cast<size_t>(std::max<gcta_blas_int>(1, 2 * n)));
+    dpstrf_(&uplo, &n, a, &lda, piv, rank, &tol, work.data(), &info);
+    return static_cast<int>(info);
+#else
+    return static_cast<int>(LAPACKE_dpstrf(LAPACK_COL_MAJOR, uplo, n, a, lda, piv, rank, tol));
 #endif
 }
 
@@ -154,6 +191,35 @@ inline int gcta_dsyevd(gcta_blas_int n, double* a, gcta_blas_int lda, double* w)
 #endif
 }
 
+// ---- gcta_ssyevd -------------------------------------------------------
+// Single-precision symmetric eigensolver (divide-and-conquer), col-major, upper.
+inline int gcta_ssyevd(gcta_blas_int n, float* a, gcta_blas_int lda, float* w)
+{
+#if defined(GCTA_USE_ACCELERATE)
+    const char    jobz = 'V', uplo = 'U';
+    gcta_blas_int info = 0;
+    gcta_blas_int lwork_q = -1, liwork_q = -1;
+    float         work_sz = 0.0f;
+    gcta_blas_int iwork_sz = 0;
+    ssyevd_(&jobz, &uplo, &n, a, &lda, w,
+            &work_sz, &lwork_q, &iwork_sz, &liwork_q, &info);
+    if (info != 0) return static_cast<int>(info);
+    gcta_blas_int lwork  = static_cast<gcta_blas_int>(work_sz);
+    gcta_blas_int liwork = iwork_sz;
+    std::vector<float>         work(lwork);
+    std::vector<gcta_blas_int> iwork(liwork);
+    ssyevd_(&jobz, &uplo, &n, a, &lda, w,
+            work.data(), &lwork, iwork.data(), &liwork, &info);
+    return static_cast<int>(info);
+#else
+#if !defined(GCTA_USE_MKL) && !defined(GCTA_LAPACKE_IS_MKL)
+    if (n >= 32766) return -1;
+#endif
+    return static_cast<int>(
+        LAPACKE_ssyevd(LAPACK_COL_MAJOR, 'V', 'U', n, a, lda, w));
+#endif
+}
+
 // ---- gcta_dsyevr -------------------------------------------------------
 // Partial symmetric eigensolver (MRRR), index range [il, iu] (1-based, ascending).
 // a[n×n]: input matrix (upper triangle, column-major); overwritten on return.
@@ -198,6 +264,115 @@ inline int gcta_dsyevr(gcta_blas_int n, double* a, gcta_blas_int lda,
                        m_found, w, z, ldz, isuppz));
 #endif
 }
+
+inline int gcta_ssyevr(gcta_blas_int n, float* a, gcta_blas_int lda,
+                       gcta_blas_int il, gcta_blas_int iu,
+                       gcta_blas_int* m_found,
+                       float* w, float* z, gcta_blas_int ldz,
+                       gcta_blas_int* isuppz)
+{
+#if defined(GCTA_USE_ACCELERATE)
+    const char   jobz = 'V', range = 'I', uplo = 'U';
+    const float  vl = 0.0f, vu = 0.0f, abstol = 0.0f;
+    gcta_blas_int info = 0;
+    gcta_blas_int lwork_q = -1, liwork_q = -1;
+    float         work_sz = 0.0f;
+    gcta_blas_int iwork_sz = 0;
+    ssyevr_(&jobz, &range, &uplo, &n, a, &lda,
+            &vl, &vu, &il, &iu, &abstol,
+            m_found, w, z, &ldz, isuppz,
+            &work_sz, &lwork_q, &iwork_sz, &liwork_q, &info);
+    if (info != 0) return static_cast<int>(info);
+    gcta_blas_int lwork  = static_cast<gcta_blas_int>(work_sz);
+    gcta_blas_int liwork = iwork_sz;
+    std::vector<float>         work(lwork);
+    std::vector<gcta_blas_int> iwork(liwork);
+    ssyevr_(&jobz, &range, &uplo, &n, a, &lda,
+            &vl, &vu, &il, &iu, &abstol,
+            m_found, w, z, &ldz, isuppz,
+            work.data(), &lwork, iwork.data(), &liwork, &info);
+    return static_cast<int>(info);
+#else
+    return static_cast<int>(
+        LAPACKE_ssyevr(LAPACK_COL_MAJOR, 'V', 'I', 'U', n, a, lda,
+                       0.0f, 0.0f, il, iu, 0.0f,
+                       m_found, w, z, ldz, isuppz));
+#endif
+}
+
+// Temporarily caps OpenMP + BLAS/LAPACK worker threads for a scoped section
+// (e.g. dsyevd(20128) on 2-socket EPYC to prevent cross-socket dsymv regression)
+// and restores the exact prior settings on destruction.
+struct ScopedBlasThreadCap {
+    int prev_omp_ = 0;
+    int64_t prev_blis_ = 0;
+    int prev_mkl_ = 0;
+    int prev_ob_ = 0;
+    using GetI64Fn = int64_t(*)();
+    using SetI64Fn = void(*)(int64_t);
+    using MklLocalFn = int(*)(int);
+    using GetIntFn = int(*)();
+    using SetIntFn = void(*)(int);
+    SetI64Fn set_blis_ = nullptr;
+    MklLocalFn set_mkl_ = nullptr;
+    SetIntFn set_ob_ = nullptr;
+    bool active_ = false;
+
+    explicit ScopedBlasThreadCap(int cap) noexcept {
+#ifdef _OPENMP
+        if (cap <= 0) return;
+        prev_omp_ = omp_get_max_threads();
+        if (cap >= prev_omp_) return;
+        active_ = true;
+        omp_set_num_threads(cap);
+#if defined(__unix__) || defined(__APPLE__)
+        if (void* self = dlopen(nullptr, RTLD_LAZY)) {
+            auto get_blis = reinterpret_cast<GetI64Fn>(dlsym(self, "bli_thread_get_num_threads"));
+            set_blis_ = reinterpret_cast<SetI64Fn>(dlsym(self, "bli_thread_set_num_threads"));
+            if (set_blis_) {
+                prev_blis_ = get_blis ? get_blis() : 0;
+                set_blis_(static_cast<int64_t>(cap));
+            }
+            // In libmkl_rt.so, PascalCase MKL_Set_Num_Threads_Local(int) is the C
+            // pass-by-value ABI, whereas lowercase mkl_set_num_threads_local is the
+            // Fortran pass-by-reference wrapper (passing an int by value segfaults).
+            set_mkl_ = reinterpret_cast<MklLocalFn>(dlsym(self, "MKL_Set_Num_Threads_Local"));
+            if (set_mkl_) {
+                prev_mkl_ = set_mkl_(cap);
+            }
+            auto get_ob = reinterpret_cast<GetIntFn>(dlsym(self, "openblas_get_num_threads"));
+            set_ob_ = reinterpret_cast<SetIntFn>(dlsym(self, "openblas_set_num_threads"));
+            if (set_ob_) {
+                prev_ob_ = get_ob ? get_ob() : 0;
+                set_ob_(cap);
+            }
+            dlclose(self);
+        }
+#endif
+#else
+        (void)cap;
+#endif
+    }
+
+    ~ScopedBlasThreadCap() noexcept {
+#ifdef _OPENMP
+        if (!active_) return;
+        if (set_blis_) {
+            set_blis_(prev_blis_ > 0 ? prev_blis_ : static_cast<int64_t>(prev_omp_));
+        }
+        if (set_mkl_) {
+            set_mkl_(prev_mkl_);
+        }
+        if (set_ob_) {
+            set_ob_(prev_ob_ > 0 ? prev_ob_ : prev_omp_);
+        }
+        omp_set_num_threads(prev_omp_);
+#endif
+    }
+
+    ScopedBlasThreadCap(const ScopedBlasThreadCap&) = delete;
+    ScopedBlasThreadCap& operator=(const ScopedBlasThreadCap&) = delete;
+};
 
 // Factor A (m x k, column-major, m >= k) in place: on return, the upper
 // k x k triangle of A holds R, the rest holds Householder reflectors, and
@@ -276,6 +451,13 @@ inline int gcta_qr_thin_Q(gcta_blas_int m, gcta_blas_int k, double* A, gcta_blas
 }
 
 inline int gcta_qr_thin_Q(gcta_blas_int m, gcta_blas_int k, float* A, gcta_blas_int lda) {
+    if (gcta_gpu::is_active() && m >= k && k >= 128 &&
+        m <= std::numeric_limits<int>::max() && lda <= std::numeric_limits<int>::max()) {
+        if (gcta_gpu::qr_thin_q_f32_host(
+                static_cast<int>(m), static_cast<int>(k), A, static_cast<int>(lda))) {
+            return 0;
+        }
+    }
     Eigen::VectorXf tau(k);
     int info = gcta_sgeqrf(m, k, A, lda, tau.data());
     if (info != 0) return info;
@@ -376,10 +558,21 @@ inline void extract_upper_f2d(
     }
 }
 
+inline int dpotrf_for_cholqr(int lapack_cap, gcta_blas_int k, double* G) {
+    if (gcta_gpu::has_fast_fp64() && k >= 1024 && k <= std::numeric_limits<int>::max()) {
+        int gpu_info = -1;
+        if (gcta_gpu::dpotrf_lower_f64_host(static_cast<int>(k), G, static_cast<int>(k), &gpu_info)) {
+            return gpu_info;
+        }
+    }
+    ScopedBlasThreadCap cap(lapack_cap);
+    return gcta_dpotrf(k, G, k);
+}
+
 // Shifted Cholesky recovery (Fukaya et al. 2020): attempts dpotrf(G_f + s*I)
 // with up to 3 escalating diagonal shifts s before giving up to Householder QR.
 inline int try_shifted_dpotrf(
-    gcta_blas_int m, gcta_blas_int k, const float* G_f, double* G) noexcept
+    gcta_blas_int m, gcta_blas_int k, const float* G_f, double* G, int lapack_cap = 0) noexcept
 {
     double trace_G = 0.0;
     double max_diag = 0.0;
@@ -404,7 +597,7 @@ inline int try_shifted_dpotrf(
         for (gcta_blas_int j = 0; j < k; ++j) {
             G[j + static_cast<size_t>(j) * k] += cur_s;
         }
-        if (gcta_dpotrf(k, G, k) == 0) {
+        if (dpotrf_for_cholqr(lapack_cap, k, G) == 0) {
             return 0;
         }
         if (cur_s >= s_cap) {
@@ -417,31 +610,233 @@ inline int try_shifted_dpotrf(
 
 }  // namespace gcta_cpu_detail
 
-// Mixed-precision Shifted CholeskyQR3 for float32 m x k subspace matrices:
+struct CholeskyQrStats {
+    int calls = 0;
+    int passes = 0;
+    int shifted = 0;
+    int householder = 0;
+};
+
+enum class CholeskyQrMode : uint8_t { Auto = 0, Sketched = 1, Standard = 2 };
+
+// Parallel row-slabbed in-place triangular right multiply:
+//   Y <- Y * T   (Y is m x k ColMajor, ldY >= m; T is k x k ColMajor, ldT >= k)
+// Strict off-triangle entries of T MUST already be zeroed:
+//   T_is_upper == true  => T(i, j) == 0 for i > j (reverse column-block sweep)
+//   T_is_upper == false => T(i, j) == 0 for i < j (forward column-block sweep)
+// Uses 4096-row x 2048-col cblas_sgemm blocks so AOCL-BLIS parallelizes both
+// JC and IC loops across all 192 cores instead of serializing cblas_strmm/strsm(Right).
+inline void gcta_right_tri_sgemm_inplace(
+    gcta_blas_int m, gcta_blas_int k,
+    float* Y, gcta_blas_int ldY,
+    const float* T, gcta_blas_int ldT,
+    bool T_is_upper)
+{
+    if (m <= 0 || k <= 0) return;
+    if (k < 512) {
+        cblas_strmm(CblasColMajor, CblasRight,
+                    T_is_upper ? CblasUpper : CblasLower,
+                    CblasNoTrans, CblasNonUnit,
+                    m, k, 1.0f, T, ldT, Y, ldY);
+        return;
+    }
+
+    constexpr gcta_blas_int kSlabM   = 4096;
+    constexpr gcta_blas_int kTriBlk  = 2048;
+    const gcta_blas_int max_rb = std::min(m, kSlabM);
+    const gcta_blas_int max_cb = std::min(k, kTriBlk);
+    std::vector<float> tile_out(static_cast<size_t>(max_rb) * static_cast<size_t>(max_cb));
+    const gcta_blas_int nb = (k + kTriBlk - 1) / kTriBlk;
+
+    for (gcta_blas_int r0 = 0; r0 < m; r0 += kSlabM) {
+        const gcta_blas_int rb = std::min(kSlabM, m - r0);
+        if (T_is_upper) {
+            for (gcta_blas_int cb = nb - 1; cb >= 0; --cb) {
+                const gcta_blas_int c0   = cb * kTriBlk;
+                const gcta_blas_int clen = std::min(kTriBlk, k - c0);
+                const gcta_blas_int k_len = c0 + clen;
+                cblas_sgemm(CblasColMajor, CblasNoTrans, CblasNoTrans,
+                            rb, clen, k_len,
+                            1.0f,
+                            Y + r0, ldY,
+                            T + static_cast<size_t>(c0) * static_cast<size_t>(ldT), ldT,
+                            0.0f, tile_out.data(), rb);
+                #pragma omp parallel for schedule(static) if (static_cast<size_t>(rb) * static_cast<size_t>(clen) >= 32768)
+                for (gcta_blas_int j = 0; j < clen; ++j) {
+                    std::memcpy(Y + r0 + static_cast<size_t>(c0 + j) * static_cast<size_t>(ldY),
+                                tile_out.data() + static_cast<size_t>(j) * static_cast<size_t>(rb),
+                                static_cast<size_t>(rb) * sizeof(float));
+                }
+            }
+        } else {
+            for (gcta_blas_int cb = 0; cb < nb; ++cb) {
+                const gcta_blas_int c0   = cb * kTriBlk;
+                const gcta_blas_int clen = std::min(kTriBlk, k - c0);
+                const gcta_blas_int k_len = k - c0;
+                cblas_sgemm(CblasColMajor, CblasNoTrans, CblasNoTrans,
+                            rb, clen, k_len,
+                            1.0f,
+                            Y + r0 + static_cast<size_t>(c0) * static_cast<size_t>(ldY), ldY,
+                            T + c0 + static_cast<size_t>(c0) * static_cast<size_t>(ldT), ldT,
+                            0.0f, tile_out.data(), rb);
+                #pragma omp parallel for schedule(static) if (static_cast<size_t>(rb) * static_cast<size_t>(clen) >= 32768)
+                for (gcta_blas_int j = 0; j < clen; ++j) {
+                    std::memcpy(Y + r0 + static_cast<size_t>(c0 + j) * static_cast<size_t>(ldY),
+                                tile_out.data() + static_cast<size_t>(j) * static_cast<size_t>(rb),
+                                static_cast<size_t>(rb) * sizeof(float));
+                }
+            }
+        }
+    }
+}
+
+namespace gcta_cpu_detail {
+
+// Apply Y <- Y * L^{-T} for lower Cholesky factor G_lower (k x k, col-major, ld=k).
+// Truncates G_lower to float32 and solves directly via Level-3 cblas_strsm(Right).
+inline bool apply_lower_chol_inv_right(
+    gcta_blas_int m, gcta_blas_int k,
+    double* G_lower, float* G_f,
+    float* Y, gcta_blas_int ldY)
+{
+    copy_lower_d2f(k, G_lower, G_f);
+    cblas_strsm(CblasColMajor, CblasRight, CblasLower, CblasTrans, CblasNonUnit,
+                m, k, 1.0f, G_f, k, Y, ldY);
+    return true;
+}
+
+inline uint64_t osnap_splitmix64(uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+// Column-parallel partitioned OSNAP sparse sign sketch W = S * Y (s x k, d = 4 nonzeros/row).
+inline void build_osnap_sketch(
+    gcta_blas_int m, gcta_blas_int k, gcta_blas_int s,
+    const float* Y, gcta_blas_int ldY,
+    float* W, gcta_blas_int ldW)
+{
+    const uint32_t part_sz = static_cast<uint32_t>(s / 4);
+    std::vector<uint32_t> tbl(static_cast<size_t>(m) * 4ULL);
+    #pragma omp parallel for schedule(static) if (m >= 8192)
+    for (gcta_blas_int i = 0; i < m; ++i) {
+        const uint64_t r0 = osnap_splitmix64(static_cast<uint64_t>(i) * 2ULL);
+        const uint64_t r1 = osnap_splitmix64(static_cast<uint64_t>(i) * 2ULL + 1ULL);
+        uint32_t* dst = tbl.data() + static_cast<size_t>(i) * 4ULL;
+        const uint32_t i0 = 0U * part_sz + static_cast<uint32_t>(static_cast<uint32_t>(r0) % part_sz);
+        const uint32_t i1 = 1U * part_sz + static_cast<uint32_t>(static_cast<uint32_t>(r0 >> 32) % part_sz);
+        const uint32_t i2 = 2U * part_sz + static_cast<uint32_t>(static_cast<uint32_t>(r1) % part_sz);
+        const uint32_t i3 = 3U * part_sz + static_cast<uint32_t>(static_cast<uint32_t>(r1 >> 32) % part_sz);
+        dst[0] = i0 | (static_cast<uint32_t>((r0 >> 30) & 1ULL) << 31);
+        dst[1] = i1 | (static_cast<uint32_t>((r0 >> 62) & 1ULL) << 31);
+        dst[2] = i2 | (static_cast<uint32_t>((r1 >> 30) & 1ULL) << 31);
+        dst[3] = i3 | (static_cast<uint32_t>((r1 >> 62) & 1ULL) << 31);
+    }
+
+    const uint32_t* const tptr = tbl.data();
+    #pragma omp parallel for schedule(static) if (k >= 4)
+    for (gcta_blas_int j = 0; j < k; ++j) {
+        float* __restrict__ w_col = W + static_cast<size_t>(j) * static_cast<size_t>(ldW);
+        std::memset(w_col, 0, static_cast<size_t>(s) * sizeof(float));
+        const float* __restrict__ y_col = Y + static_cast<size_t>(j) * static_cast<size_t>(ldY);
+        for (gcta_blas_int i = 0; i < m; ++i) {
+            const float yv = 0.5f * y_col[i];
+            const float nv = -yv;
+            const uint32_t* const tp = tptr + static_cast<size_t>(i) * 4ULL;
+            const uint32_t p0 = tp[0];
+            const uint32_t p1 = tp[1];
+            const uint32_t p2 = tp[2];
+            const uint32_t p3 = tp[3];
+            w_col[p0 & 0x7FFFFFFFu] += (p0 & 0x80000000u) ? nv : yv;
+            w_col[p1 & 0x7FFFFFFFu] += (p1 & 0x80000000u) ? nv : yv;
+            w_col[p2 & 0x7FFFFFFFu] += (p2 & 0x80000000u) ? nv : yv;
+            w_col[p3 & 0x7FFFFFFFu] += (p3 & 0x80000000u) ? nv : yv;
+        }
+    }
+}
+
+}  // namespace gcta_cpu_detail
+
+// Mixed-precision Shifted / Sketched CholeskyQR for float32 m x k subspace matrices:
 //   - Column L2 pre-normalization balances wildly scaled power-iteration columns.
-//   - O(m * k^2) SYRK and TRSM run in float32 (cblas_ssyrk / cblas_strsm), while
-//     the tiny k x k Gram Cholesky factorization runs in double (gcta_dpotrf).
-//   - If pass-0 dpotrf fails due to float32 Gram rounding on an ill-conditioned Y,
-//     attempts shifted Cholesky G + s*I recovery followed by two unshifted
-//     CholeskyQR passes (Shifted CholeskyQR3) before falling back to Householder
-//     sgeqrf/sorgqr (keeping O(m*k^2) fully Level-3 BLAS across all cores).
+//   - Auto defaults to Standard Shifted CholeskyQR (direct cblas_ssyrk + dpotrf + strsm).
+//     When qr_mode == Sketched (opt-in --reml-qr-mode sketched), Pass 0 forms
+//     G_0 = (S Y)^T (S Y) from an OSNAP sparse sign sketch of height s = 2k + 256,
+//     and min_passes >= 2 adds 1 exact full-m polish pass.
+//   - LAPACK dpotrf on k >= 512 is capped at 48 threads to avoid barrier contention.
 inline int gcta_cholesky_qr_thin_Q(gcta_blas_int m, gcta_blas_int k, float* Y, gcta_blas_int ldY,
-                                    Eigen::MatrixXd* workspace = nullptr) {
+                                    Eigen::MatrixXd* workspace = nullptr,
+                                    Eigen::MatrixXf* workspace_f = nullptr,
+                                    int min_passes = 2,
+                                    CholeskyQrStats* stats = nullptr,
+                                    CholeskyQrMode qr_mode = CholeskyQrMode::Auto) {
     if (m <= 0 || k <= 0) return 0;
+    if (stats) ++stats->calls;
 
     // Column L2 pre-normalization (preserves col(Y), reduces artificial kappa(Y)).
-    #pragma omp parallel for schedule(static)
-    for (gcta_blas_int j = 0; j < k; ++j) {
-        float* col = Y + static_cast<size_t>(j) * ldY;
-        double norm2 = 0.0;
-        for (gcta_blas_int i = 0; i < m; ++i) {
-            const double v = static_cast<double>(col[i]);
-            norm2 += v * v;
+    if (k <= 64 && m >= 16384) {
+        double norm2_sum[64]{};
+        float inv_norm[64]{};
+        #pragma omp parallel
+        {
+            const int tid = omp_get_thread_num();
+            const int nt  = omp_get_num_threads();
+            const gcta_blas_int r0 = static_cast<gcta_blas_int>((static_cast<int64_t>(m) * tid) / nt);
+            const gcta_blas_int r1 = static_cast<gcta_blas_int>((static_cast<int64_t>(m) * (tid + 1)) / nt);
+            double loc[64]{};
+            for (gcta_blas_int j = 0; j < k; ++j) {
+                const float* __restrict__ col = Y + static_cast<size_t>(j) * ldY;
+                double s = 0.0;
+                #pragma omp simd reduction(+:s)
+                for (gcta_blas_int i = r0; i < r1; ++i) {
+                    const double v = static_cast<double>(col[i]);
+                    s += v * v;
+                }
+                loc[j] = s;
+            }
+            #pragma omp critical
+            {
+                for (gcta_blas_int j = 0; j < k; ++j) {
+                    norm2_sum[j] += loc[j];
+                }
+            }
+            #pragma omp barrier
+            #pragma omp single
+            {
+                for (gcta_blas_int j = 0; j < k; ++j) {
+                    const double n2 = norm2_sum[j];
+                    inv_norm[j] = (n2 > 0.0 && std::isfinite(n2)) ? static_cast<float>(1.0 / std::sqrt(n2)) : 0.0f;
+                }
+            }
+            for (gcta_blas_int j = 0; j < k; ++j) {
+                const float inv = inv_norm[j];
+                if (inv > 0.0f) {
+                    float* __restrict__ col = Y + static_cast<size_t>(j) * ldY;
+                    #pragma omp simd
+                    for (gcta_blas_int i = r0; i < r1; ++i) {
+                        col[i] *= inv;
+                    }
+                }
+            }
         }
-        if (norm2 > 0.0 && std::isfinite(norm2)) {
-            const float inv_norm = static_cast<float>(1.0 / std::sqrt(norm2));
+    } else {
+        #pragma omp parallel for schedule(static) if (static_cast<size_t>(m) * static_cast<size_t>(k) >= 65536)
+        for (gcta_blas_int j = 0; j < k; ++j) {
+            float* __restrict__ col = Y + static_cast<size_t>(j) * ldY;
+            double norm2 = 0.0;
+            #pragma omp simd reduction(+:norm2)
             for (gcta_blas_int i = 0; i < m; ++i) {
-                col[i] *= inv_norm;
+                const double v = static_cast<double>(col[i]);
+                norm2 += v * v;
+            }
+            if (norm2 > 0.0 && std::isfinite(norm2)) {
+                const float inv_norm = static_cast<float>(1.0 / std::sqrt(norm2));
+                #pragma omp simd
+                for (gcta_blas_int i = 0; i < m; ++i) {
+                    col[i] *= inv_norm;
+                }
             }
         }
     }
@@ -449,34 +844,249 @@ inline int gcta_cholesky_qr_thin_Q(gcta_blas_int m, gcta_blas_int k, float* Y, g
     Eigen::MatrixXd local_G;
     Eigen::MatrixXd& G = workspace ? *workspace : local_G;
     G.resize(k, k);
-    Eigen::MatrixXf G_f(k, k);
+    Eigen::MatrixXf local_Gf;
+    Eigen::MatrixXf& G_f = workspace_f ? *workspace_f : local_Gf;
+    G_f.resize(k, k);
 
-    bool used_shift = false;
-    int max_passes = 2;
-    for (int pass = 0; pass < max_passes; ++pass) {
+    const int base_passes = std::clamp(min_passes, 1, 2);
+    const int lapack_cap = (k >= 512) ? std::min(omp_get_max_threads(), 48) : 0;
+    const bool want_gpu_qr =
+        gcta_gpu::is_active() && k >= 256 &&
+        m <= std::numeric_limits<int>::max() && k <= std::numeric_limits<int>::max() &&
+        ldY <= std::numeric_limits<int>::max() &&
+        (static_cast<uint64_t>(m) * static_cast<uint64_t>(k) * static_cast<uint64_t>(k) >= (32ULL << 20));
+
+    // Sketched CholeskyQR (sCholeskyQR): strictly opt-in via qr_mode == Sketched.
+    const bool try_sketched = (qr_mode == CholeskyQrMode::Sketched) && (k >= 64 && m >= 3 * k);
+    if (try_sketched) {
+        gcta_blas_int s = std::min<gcta_blas_int>(
+            m, std::max<gcta_blas_int>(2 * k + 256, 4096));
+        s = (s / 4) * 4;
+        if (s >= 2 * k && s < m) {
+            Eigen::MatrixXf W(s, k);
+            gcta_cpu_detail::build_osnap_sketch(m, k, s, Y, ldY, W.data(), s);
+            if (!want_gpu_qr ||
+                !gcta_gpu::syrk_lower_tn_f32_host(
+                    static_cast<int>(k), static_cast<int>(s),
+                    W.data(), static_cast<int>(s), G_f.data(), static_cast<int>(k))) {
+                cblas_ssyrk(CblasColMajor, CblasLower, CblasTrans, k, s, 1.0f, W.data(), s, 0.0f, G_f.data(), k);
+            }
+            W.resize(0, 0);
+            gcta_cpu_detail::copy_lower_f2d(k, G_f.data(), G.data());
+
+            const int sk_info = gcta_cpu_detail::dpotrf_for_cholqr(lapack_cap, k, G.data());
+            if (sk_info == 0) {
+                gcta_gpu::CholeskyQrGpuSession sk_gpu;
+                bool use_sk_gpu = want_gpu_qr && sk_gpu.begin(static_cast<int>(m), static_cast<int>(k), Y, static_cast<int>(ldY));
+                bool sk_ok = false;
+                if (use_sk_gpu) {
+                    gcta_cpu_detail::copy_lower_d2f(k, G.data(), G_f.data());
+                    if (sk_gpu.apply_inv_chol_right(G_f.data(), static_cast<int>(k), Y, static_cast<int>(ldY))) {
+                        sk_ok = true;
+                    } else {
+                        use_sk_gpu = false;
+                        if (sk_gpu.is_resident()) {
+                            sk_gpu.release();
+                            sk_ok = gcta_cpu_detail::apply_lower_chol_inv_right(m, k, G.data(), G_f.data(), Y, ldY);
+                        } else {
+                            sk_gpu.release();
+                            // Row-tiled apply failed partway: restore/skip sketched shortcut and run standard loop.
+                            sk_ok = false;
+                        }
+                    }
+                } else {
+                    sk_ok = gcta_cpu_detail::apply_lower_chol_inv_right(m, k, G.data(), G_f.data(), Y, ldY);
+                }
+
+                if (sk_ok) {
+                    if (stats) ++stats->passes;
+                    if (base_passes == 1) {
+                        if (!use_sk_gpu || sk_gpu.finish(Y, static_cast<int>(ldY))) {
+                            return 0;
+                        }
+                    } else {
+                        // Pass 1: 1 exact full-m unshifted polish pass.
+                        if (stats) ++stats->passes;
+                        bool gram_ok = false;
+                        if (use_sk_gpu) {
+                            gram_ok = sk_gpu.compute_gram_lower(Y, static_cast<int>(ldY), G_f.data(), static_cast<int>(k));
+                            if (!gram_ok) {
+                                use_sk_gpu = false;
+                                if (!sk_gpu.finish(Y, static_cast<int>(ldY))) {
+                                    sk_gpu.release();
+                                }
+                            }
+                        }
+                        if (!use_sk_gpu) {
+                            cblas_ssyrk(CblasColMajor, CblasLower, CblasTrans, k, m, 1.0f, Y, ldY, 0.0f, G_f.data(), k);
+                            gram_ok = true;
+                        }
+                        if (gram_ok) {
+                            gcta_cpu_detail::copy_lower_f2d(k, G_f.data(), G.data());
+                            const int p1_info = gcta_cpu_detail::dpotrf_for_cholqr(lapack_cap, k, G.data());
+                            if (p1_info == 0) {
+                                if (use_sk_gpu) {
+                                    gcta_cpu_detail::copy_lower_d2f(k, G.data(), G_f.data());
+                                    if (sk_gpu.apply_inv_chol_right(G_f.data(), static_cast<int>(k), Y, static_cast<int>(ldY)) &&
+                                        sk_gpu.finish(Y, static_cast<int>(ldY))) {
+                                        return 0;
+                                    }
+                                    if (!sk_gpu.is_resident()) {
+                                        // Y on host still holds orthonormal Pass-0 Q if non-resident trsm failed early.
+                                    }
+                                    sk_gpu.release();
+                                } else if (gcta_cpu_detail::apply_lower_chol_inv_right(m, k, G.data(), G_f.data(), Y, ldY)) {
+                                    return 0;
+                                }
+                            } else if (use_sk_gpu) {
+                                // Sync Y_1 back to host before falling through to standard shifted/CPU recovery.
+                                if (!sk_gpu.finish(Y, static_cast<int>(ldY))) sk_gpu.release();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    int cpu_start_pass = 0;
+    int cpu_shifts_used = 0;
+    bool cpu_prev_shifted = false;
+    int cpu_max_passes = base_passes;
+
+    if (want_gpu_qr) {
+        gcta_gpu::CholeskyQrGpuSession gpu_qr;
+        if (gpu_qr.begin(static_cast<int>(m), static_cast<int>(k), Y, static_cast<int>(ldY))) {
+            const int stats_passes_init = stats ? stats->passes : 0;
+            const int stats_shifted_init = stats ? stats->shifted : 0;
+            const bool was_resident = gpu_qr.is_resident();
+            bool gpu_failed = false;
+            bool need_host_apply_cur_pass = false;
+            int fail_pass = 0;
+            int shifts_used = 0;
+            bool prev_shifted = false;
+            int max_passes = base_passes;
+            for (int pass = 0; pass < max_passes; ++pass) {
+                if (stats) ++stats->passes;
+                if (!gpu_qr.compute_gram_lower(Y, static_cast<int>(ldY), G_f.data(), static_cast<int>(k))) {
+                    gpu_failed = true;
+                    fail_pass = pass;
+                    break;
+                }
+                if (gpu_qr.is_resident() && pass >= 1 && !prev_shifted) {
+                    int sp_info = -1;
+                    const int sp_rc = gpu_qr.try_spotrf_and_apply_resident(&sp_info);
+                    if (sp_rc == 0) {
+                        prev_shifted = false;
+                        continue;
+                    }
+                    if (sp_rc < 0) {
+                        gpu_failed = true;
+                        fail_pass = pass;
+                        break;
+                    }
+                }
+                gcta_cpu_detail::copy_lower_f2d(k, G_f.data(), G.data());
+                const int info = gcta_cpu_detail::dpotrf_for_cholqr(lapack_cap, k, G.data());
+                if (info != 0) {
+                    if ((pass == 0 || prev_shifted) && shifts_used < 2) {
+                        const int sh_info = gcta_cpu_detail::try_shifted_dpotrf(m, k, G_f.data(), G.data(), lapack_cap);
+                        if (sh_info == 0) {
+                            ++shifts_used;
+                            prev_shifted = true;
+                            if (stats) ++stats->shifted;
+                            max_passes = std::max(max_passes, pass + 3);
+                        } else {
+                            if (stats) ++stats->householder;
+                            gpu_qr.release();
+                            return gcta_qr_thin_Q(m, k, Y, ldY);
+                        }
+                    } else if (prev_shifted) {
+                        if (stats) ++stats->householder;
+                        gpu_qr.release();
+                        return gcta_qr_thin_Q(m, k, Y, ldY);
+                    } else {
+                        break;
+                    }
+                } else {
+                    prev_shifted = false;
+                }
+                gcta_cpu_detail::copy_lower_d2f(k, G.data(), G_f.data());
+                int apply_done_rows = 0;
+                if (!gpu_qr.apply_inv_chol_right(G_f.data(), static_cast<int>(k), Y, static_cast<int>(ldY),
+                                                 &apply_done_rows)) {
+                    gpu_failed = true;
+                    fail_pass = pass;
+                    need_host_apply_cur_pass = !was_resident;
+                    if (!was_resident && apply_done_rows > 0) {
+                        gpu_qr.release();
+                        return -1;
+                    }
+                    break;
+                }
+            }
+            if (!gpu_failed && gpu_qr.finish(Y, static_cast<int>(ldY))) {
+                return 0;
+            }
+            gpu_qr.release();
+            if (was_resident) {
+                if (stats) {
+                    stats->passes = stats_passes_init;
+                    stats->shifted = stats_shifted_init;
+                }
+            } else if (gpu_failed) {
+                if (need_host_apply_cur_pass) {
+                    if (!gcta_cpu_detail::apply_lower_chol_inv_right(m, k, G.data(), G_f.data(), Y, ldY)) {
+                        if (stats) ++stats->householder;
+                        return gcta_qr_thin_Q(m, k, Y, ldY);
+                    }
+                    cpu_start_pass = fail_pass + 1;
+                } else {
+                    if (stats && stats->passes > stats_passes_init) --stats->passes;
+                    cpu_start_pass = fail_pass;
+                }
+                cpu_shifts_used = shifts_used;
+                cpu_prev_shifted = prev_shifted;
+                cpu_max_passes = max_passes;
+            }
+        }
+    }
+
+    int shifts_used = cpu_shifts_used;
+    bool prev_shifted = cpu_prev_shifted;
+    int max_passes = cpu_max_passes;
+    for (int pass = cpu_start_pass; pass < max_passes; ++pass) {
+        if (stats) ++stats->passes;
         cblas_ssyrk(CblasColMajor, CblasLower, CblasTrans, k, m, 1.0f, Y, ldY, 0.0f, G_f.data(), k);
         gcta_cpu_detail::copy_lower_f2d(k, G_f.data(), G.data());
-        const int info = gcta_dpotrf(k, G.data(), k);
+        const int info = gcta_cpu_detail::dpotrf_for_cholqr(lapack_cap, k, G.data());
         if (info != 0) {
-            if (pass == 0) {
-                if (gcta_cpu_detail::try_shifted_dpotrf(m, k, G_f.data(), G.data()) == 0) {
-                    used_shift = true;
-                    max_passes = 3;
+            if ((pass == 0 || prev_shifted) && shifts_used < 2) {
+                const int sh_info = gcta_cpu_detail::try_shifted_dpotrf(m, k, G_f.data(), G.data(), lapack_cap);
+                if (sh_info == 0) {
+                    ++shifts_used;
+                    prev_shifted = true;
+                    if (stats) ++stats->shifted;
+                    max_passes = std::max(max_passes, pass + 3);
                 } else {
+                    if (stats) ++stats->householder;
                     return gcta_qr_thin_Q(m, k, Y, ldY);
                 }
-            } else if (used_shift && pass == 1) {
-                // Shifted pass-0 Y_1 is not orthonormal yet; unshifted pass-1 failure
-                // indicates genuine rank deficiency or extreme ill-conditioning.
+            } else if (prev_shifted) {
+                // After 2 shifted passes, failure on unshifted polish indicates genuine rank deficiency.
+                if (stats) ++stats->householder;
                 return gcta_qr_thin_Q(m, k, Y, ldY);
             } else {
                 // Previous unshifted pass already produced an orthonormal Q; skip refinement.
                 break;
             }
+        } else {
+            prev_shifted = false;
         }
-        gcta_cpu_detail::copy_lower_d2f(k, G.data(), G_f.data());
-        cblas_strsm(CblasColMajor, CblasRight, CblasLower, CblasTrans, CblasNonUnit,
-                    m, k, 1.0f, G_f.data(), k, Y, ldY);
+        if (!gcta_cpu_detail::apply_lower_chol_inv_right(m, k, G.data(), G_f.data(), Y, ldY)) {
+            if (stats) ++stats->householder;
+            return gcta_qr_thin_Q(m, k, Y, ldY);
+        }
     }
     return 0;
 }
@@ -580,6 +1190,46 @@ inline int gcta_cholesky_qr_thin_QR(gcta_blas_int m, gcta_blas_int k, float* Y, 
   #define GCTA_HAS_AOCL_BF16_GEMM 0
 #endif
 
+// Runtime CPUID gating: AOCL-DLP INT8 VNNI and BF16 kernels require Zen 4+
+// AVX-512 VNNI/BF16 extensions and silently no-op on Zen 2/3 nodes (e.g. EPYC 7742).
+inline bool gcta_cpu_has_aocl_s8_gemm() noexcept {
+#if !GCTA_HAS_AOCL_S8_GEMM
+    return false;
+#elif GCTA_CPU_x86 && (defined(__GNUC__) || defined(__clang__))
+  #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+    return true;
+  #else
+    static const bool ok =
+        __builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("avx512bw") &&
+        __builtin_cpu_supports("avx512vl") &&
+        __builtin_cpu_supports("avx512vnni");
+    return ok;
+  #endif
+#else
+    return false;
+#endif
+}
+
+inline bool gcta_cpu_has_aocl_bf16_gemm() noexcept {
+#if !GCTA_HAS_AOCL_BF16_GEMM
+    return false;
+#elif GCTA_CPU_x86 && (defined(__GNUC__) || defined(__clang__))
+  #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512BF16__)
+    return true;
+  #else
+    static const bool ok =
+        __builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("avx512bw") &&
+        __builtin_cpu_supports("avx512vl") &&
+        __builtin_cpu_supports("avx512bf16");
+    return ok;
+  #endif
+#else
+    return false;
+#endif
+}
+
 namespace gcta_cpu_detail {
 
 #if GCTA_HAS_AOCL_S8_GEMM
@@ -680,6 +1330,101 @@ inline void f32_to_bf16_rne_avx512bf16(const float* src, uint16_t* dst, size_t n
 }
 #endif
 
+// Portable IEEE 754 binary16 (FP16) conversion helpers with Round-to-Nearest-Even (RNE).
+inline uint16_t f32_to_fp16_rne_one_scalar(float x) noexcept {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, sizeof(u));
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const uint32_t abs_u = u & 0x7FFFFFFFu;
+    if (abs_u > 0x7F800000u) {
+        // Quiet NaN preservation
+        return static_cast<uint16_t>(sign | 0x7E00u | ((abs_u >> 13) & 0x03FFu));
+    }
+    const int32_t exp = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = u & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x00800000u;
+        const int shift = 14 - exp;
+        const uint32_t round_bit = 1u << (shift - 1);
+        const uint32_t sticky = (mant & (round_bit - 1u)) != 0u;
+        const uint32_t lsb = (mant >> shift) & 1u;
+        return static_cast<uint16_t>(sign | ((mant + round_bit - 1u + (sticky | lsb)) >> shift));
+    }
+    if (exp >= 31) {
+        return static_cast<uint16_t>(sign | 0x7C00u);
+    }
+    const uint32_t round_bit = 0x00001000u;
+    const uint32_t sticky = (mant & 0x00000FFFu) != 0u;
+    const uint32_t lsb = (mant >> 13) & 1u;
+    uint32_t h = sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13);
+    h += ((mant & round_bit) != 0u) && (sticky || lsb);
+    return static_cast<uint16_t>(h);
+}
+
+inline float fp16_to_f32_one_scalar(uint16_t h) noexcept {
+    const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+    const uint32_t exp = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
+    uint32_t mant = static_cast<uint32_t>(h) & 0x03FFu;
+    uint32_t u = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            u = sign;
+        } else {
+            uint32_t e = 127 - 14;
+            while ((mant & 0x0400u) == 0u) {
+                mant <<= 1;
+                --e;
+            }
+            mant &= 0x03FFu;
+            u = sign | (e << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        u = sign | 0x7F800000u | (mant != 0u ? ((mant << 13) | 0x00400000u) : 0u);
+    } else {
+        u = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+#if GCTA_CPU_x86 && (defined(__GNUC__) || defined(__clang__))
+#if defined(__F16C__)
+inline void f32_to_fp16_rne_f16c(const float* src, uint16_t* dst, size_t n) noexcept {
+#else
+__attribute__((target("avx,f16c"), noinline))
+inline void f32_to_fp16_rne_f16c(const float* src, uint16_t* dst, size_t n) noexcept {
+#endif
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 vf = _mm256_loadu_ps(src + i);
+        const __m128i vh = _mm256_cvtps_ph(vf, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), vh);
+    }
+    for (; i < n; ++i) {
+        dst[i] = f32_to_fp16_rne_one_scalar(src[i]);
+    }
+}
+
+#if defined(__F16C__)
+inline void fp16_to_f32_f16c(const uint16_t* src, float* dst, size_t n) noexcept {
+#else
+__attribute__((target("avx,f16c"), noinline))
+inline void fp16_to_f32_f16c(const uint16_t* src, float* dst, size_t n) noexcept {
+#endif
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m128i vh = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        const __m256 vf = _mm256_cvtph_ps(vh);
+        _mm256_storeu_ps(dst + i, vf);
+    }
+    for (; i < n; ++i) {
+        dst[i] = fp16_to_f32_one_scalar(src[i]);
+    }
+}
+#endif
+
 }  // namespace gcta_cpu_detail
 
 // Compute C(rows x cols, column-major, leading dim ldc) = A(rows x K, lda) * B(cols x K, ldb)^T
@@ -702,18 +1447,18 @@ inline void gcta_gemm_s8s8s32_colmajor_nt(
 {
     if (rows <= 0 || cols <= 0 || K <= 0) return;
 #if GCTA_HAS_AOCL_S8_GEMM
-    (void)scratch_A_f32;
-    (void)scratch_B_f32;
-    (void)scratch_C_f32;
-    aocl_gemm_u8s8s32os32('r', 't', 'n',
-                          cols, rows, K,
-                          1,
-                          reinterpret_cast<const uint8_t*>(B), ldb, 'n',
-                          A, lda, 'n',
-                          0,
-                          C, ldc,
-                          nullptr);
-#else
+    if (gcta_cpu_has_aocl_s8_gemm()) {
+        aocl_gemm_u8s8s32os32('r', 't', 'n',
+                              cols, rows, K,
+                              1,
+                              reinterpret_cast<const uint8_t*>(B), ldb, 'n',
+                              A, lda, 'n',
+                              0,
+                              C, ldc,
+                              nullptr);
+        return;
+    }
+#endif
     const size_t size_A = static_cast<size_t>(rows) * static_cast<size_t>(K);
     if (scratch_A_f32.size() < size_A) scratch_A_f32.resize(size_A);
     #pragma omp parallel for schedule(static)
@@ -751,7 +1496,6 @@ inline void gcta_gemm_s8s8s32_colmajor_nt(
             dst[r] = static_cast<int32_t>(src[r]);
         }
     }
-#endif
 }
 
 // Compute C(rows x cols, column-major, leading dim ldc) =
@@ -774,19 +1518,25 @@ inline void gcta_gemm_s8s8s32_colmajor_nn(
     std::vector<float>& scratch_C_f32)
 {
     if (rows <= 0 || cols <= 0 || K <= 0) return;
+    if (gcta_gpu::has_int8_imma() &&
+        static_cast<size_t>(rows) * static_cast<size_t>(cols) * static_cast<size_t>(K) >= (1ULL << 24)) {
+        if (gcta_gpu::gemm_s8s8s32_colmajor_nn_host(rows, cols, K, A, lda, B, ldb, C, ldc, beta)) {
+            return;
+        }
+    }
 #if GCTA_HAS_AOCL_S8_GEMM
-    (void)scratch_A_f32;
-    (void)scratch_B_f32;
-    (void)scratch_C_f32;
-    aocl_gemm_u8s8s32os32('r', 'n', 'n',
-                          cols, rows, K,
-                          1,
-                          reinterpret_cast<const uint8_t*>(B), ldb, 'n',
-                          A, lda, 'n',
-                          beta,
-                          C, ldc,
-                          nullptr);
-#else
+    if (gcta_cpu_has_aocl_s8_gemm()) {
+        aocl_gemm_u8s8s32os32('r', 'n', 'n',
+                              cols, rows, K,
+                              1,
+                              reinterpret_cast<const uint8_t*>(B), ldb, 'n',
+                              A, lda, 'n',
+                              beta,
+                              C, ldc,
+                              nullptr);
+        return;
+    }
+#endif
     const size_t size_A = static_cast<size_t>(rows) * static_cast<size_t>(K);
     if (scratch_A_f32.size() < size_A) scratch_A_f32.resize(size_A);
     #pragma omp parallel for schedule(static)
@@ -834,7 +1584,6 @@ inline void gcta_gemm_s8s8s32_colmajor_nn(
             }
         }
     }
-#endif
 }
 
 // Query byte size required to pre-reorder A_col(rows x K, col-major signed int8_t)
@@ -844,7 +1593,7 @@ inline void gcta_gemm_s8s8s32_colmajor_nn(
 // Returns 0 when !GCTA_HAS_AOCL_S8_GEMM.
 inline size_t gcta_u8s8s32_reorder_b_size(gcta_blas_int rows, gcta_blas_int K) {
 #if GCTA_HAS_AOCL_S8_GEMM
-    if (rows <= 0 || K <= 0) return 0;
+    if (rows <= 0 || K <= 0 || !gcta_cpu_has_aocl_s8_gemm()) return 0;
     return gcta_cpu_detail::call_aocl_get_reorder_buf_size(
         &aocl_get_reorder_buf_size_u8s8s32os32, 'r', 'n', 'b', K, rows);
 #else
@@ -863,7 +1612,7 @@ inline void gcta_u8s8s32_reorder_b(
     int8_t* dst_reordered)
 {
 #if GCTA_HAS_AOCL_S8_GEMM
-    if (rows <= 0 || K <= 0 || A_col == nullptr || dst_reordered == nullptr) return;
+    if (rows <= 0 || K <= 0 || A_col == nullptr || dst_reordered == nullptr || !gcta_cpu_has_aocl_s8_gemm()) return;
     gcta_cpu_detail::call_aocl_reorder(
         &aocl_reorder_u8s8s32os32, 'r', 'n', 'b',
         A_col, dst_reordered, K, rows, lda);
@@ -891,12 +1640,14 @@ inline void gcta_gemm_u8s8s32_colmajor_nn_reordered(
     std::vector<float>& scratch_C_f32)
 {
     if (rows <= 0 || cols <= 0 || K <= 0) return;
+    if (gcta_gpu::has_int8_imma() &&
+        static_cast<size_t>(rows) * static_cast<size_t>(cols) * static_cast<size_t>(K) >= (1ULL << 24)) {
+        if (gcta_gpu::gemm_s8s8s32_colmajor_nn_host(rows, cols, K, A_fallback_col, lda, B, ldb, C, ldc, beta)) {
+            return;
+        }
+    }
 #if GCTA_HAS_AOCL_S8_GEMM
-    if (A_reordered != nullptr) {
-        (void)A_fallback_col;
-        (void)scratch_A_f32;
-        (void)scratch_B_f32;
-        (void)scratch_C_f32;
+    if (A_reordered != nullptr && gcta_cpu_has_aocl_s8_gemm()) {
         aocl_gemm_u8s8s32os32('r', 'n', 'n',
                               cols, rows, K,
                               1,
@@ -930,34 +1681,35 @@ inline void gcta_syrk_s8s8s32_lower_colmajor_nt(
 {
     if (cols <= 0 || K <= 0) return;
 #if GCTA_HAS_AOCL_S8_GEMM
-    (void)scratch_A_f32;
-    (void)scratch_C_f32;
-    constexpr gcta_blas_int kDiagBlock = 1024;
-    for (gcta_blas_int j = 0; j < cols; j += kDiagBlock) {
-        const gcta_blas_int jb = std::min(kDiagBlock, cols - j);
-        const int8_t* A_j = A + j;
-        aocl_gemm_u8s8s32os32('r', 't', 'n',
-                              jb, jb, K,
-                              1,
-                              reinterpret_cast<const uint8_t*>(A_j), lda, 'n',
-                              A_j, lda, 'n',
-                              0,
-                              C + j + static_cast<size_t>(j) * ldc, ldc,
-                              nullptr);
-        const gcta_blas_int rem = cols - (j + jb);
-        if (rem > 0) {
-            const int8_t* A_below = A + (j + jb);
+    if (gcta_cpu_has_aocl_s8_gemm()) {
+        constexpr gcta_blas_int kDiagBlock = 1024;
+        for (gcta_blas_int j = 0; j < cols; j += kDiagBlock) {
+            const gcta_blas_int jb = std::min(kDiagBlock, cols - j);
+            const int8_t* A_j = A + j;
             aocl_gemm_u8s8s32os32('r', 't', 'n',
-                                  jb, rem, K,
+                                  jb, jb, K,
                                   1,
                                   reinterpret_cast<const uint8_t*>(A_j), lda, 'n',
-                                  A_below, lda, 'n',
+                                  A_j, lda, 'n',
                                   0,
-                                  C + (j + jb) + static_cast<size_t>(j) * ldc, ldc,
+                                  C + j + static_cast<size_t>(j) * ldc, ldc,
                                   nullptr);
+            const gcta_blas_int rem = cols - (j + jb);
+            if (rem > 0) {
+                const int8_t* A_below = A + (j + jb);
+                aocl_gemm_u8s8s32os32('r', 't', 'n',
+                                      jb, rem, K,
+                                      1,
+                                      reinterpret_cast<const uint8_t*>(A_j), lda, 'n',
+                                      A_below, lda, 'n',
+                                      0,
+                                      C + (j + jb) + static_cast<size_t>(j) * ldc, ldc,
+                                      nullptr);
+            }
         }
+        return;
     }
-#else
+#endif
     const size_t size_A = static_cast<size_t>(cols) * static_cast<size_t>(K);
     if (scratch_A_f32.size() < size_A) scratch_A_f32.resize(size_A);
     #pragma omp parallel for schedule(static)
@@ -985,7 +1737,6 @@ inline void gcta_syrk_s8s8s32_lower_colmajor_nt(
             dst[r] = static_cast<int32_t>(src[r]);
         }
     }
-#endif
 }
 
 // Compute C(rows x cols, column-major, leading dim ldc) =
@@ -1006,19 +1757,25 @@ inline void gcta_gemm_u8s8s32_kmajor_nt_beta(
     std::vector<float>& scratch_C_f32)
 {
     if (rows <= 0 || cols <= 0 || K <= 0) return;
+    if (gcta_gpu::has_int8_imma() &&
+        static_cast<size_t>(rows) * static_cast<size_t>(cols) * static_cast<size_t>(K) >= (1ULL << 26)) {
+        if (gcta_gpu::gemm_u8s8s32_kmajor_nt_host(rows, cols, K, A_kmajor, ldK, B_kmajor, C, ldc, beta)) {
+            return;
+        }
+    }
 #if GCTA_HAS_AOCL_S8_GEMM
-    (void)scratch_A_f32;
-    (void)scratch_B_f32;
-    (void)scratch_C_f32;
-    aocl_gemm_u8s8s32os32('r', 'n', 't',
-                          cols, rows, K,
-                          1,
-                          reinterpret_cast<const uint8_t*>(B_kmajor), ldK, 'n',
-                          A_kmajor, ldK, 'n',
-                          beta,
-                          C, ldc,
-                          nullptr);
-#else
+    if (gcta_cpu_has_aocl_s8_gemm()) {
+        aocl_gemm_u8s8s32os32('r', 'n', 't',
+                              cols, rows, K,
+                              1,
+                              reinterpret_cast<const uint8_t*>(B_kmajor), ldK, 'n',
+                              A_kmajor, ldK, 'n',
+                              beta,
+                              C, ldc,
+                              nullptr);
+        return;
+    }
+#endif
     constexpr gcta_blas_int kMaxTile = 4096;
     for (gcta_blas_int c0 = 0; c0 < cols; c0 += kMaxTile) {
         const gcta_blas_int cb = std::min(kMaxTile, cols - c0);
@@ -1073,7 +1830,6 @@ inline void gcta_gemm_u8s8s32_kmajor_nt_beta(
             }
         }
     }
-#endif
 }
 
 inline void gcta_gemm_s8s8s32_kmajor_nt(
@@ -1096,7 +1852,7 @@ inline void gcta_gemm_s8s8s32_kmajor_nt(
 // Returns 0 when !GCTA_HAS_AOCL_S8_GEMM.
 inline size_t gcta_u8s8s32_reorder_bt_size(gcta_blas_int rows, gcta_blas_int K) {
 #if GCTA_HAS_AOCL_S8_GEMM
-    if (rows <= 0 || K <= 0) return 0;
+    if (rows <= 0 || K <= 0 || !gcta_cpu_has_aocl_s8_gemm()) return 0;
     return gcta_cpu_detail::call_aocl_get_reorder_buf_size(
         &aocl_get_reorder_buf_size_u8s8s32os32, 'r', 't', 'b', K, rows);
 #else
@@ -1115,7 +1871,7 @@ inline void gcta_u8s8s32_reorder_bt(
     int8_t* dst_reordered)
 {
 #if GCTA_HAS_AOCL_S8_GEMM
-    if (rows <= 0 || K <= 0 || A_kmajor == nullptr || dst_reordered == nullptr) return;
+    if (rows <= 0 || K <= 0 || A_kmajor == nullptr || dst_reordered == nullptr || !gcta_cpu_has_aocl_s8_gemm()) return;
     gcta_cpu_detail::call_aocl_reorder(
         &aocl_reorder_u8s8s32os32, 'r', 't', 'b',
         A_kmajor, dst_reordered, K, rows, ldK);
@@ -1145,12 +1901,14 @@ inline void gcta_gemm_u8s8s32_kmajor_nt_beta_reordered(
     std::vector<float>& scratch_C_f32)
 {
     if (rows <= 0 || cols <= 0 || K <= 0) return;
+    if (gcta_gpu::has_int8_imma() &&
+        static_cast<size_t>(rows) * static_cast<size_t>(cols) * static_cast<size_t>(K) >= (1ULL << 26)) {
+        if (gcta_gpu::gemm_u8s8s32_kmajor_nt_host(rows, cols, K, A_fallback_kmajor, ldK, B_kmajor, C, ldc, beta)) {
+            return;
+        }
+    }
 #if GCTA_HAS_AOCL_S8_GEMM
-    if (A_reordered != nullptr) {
-        (void)A_fallback_kmajor;
-        (void)scratch_A_f32;
-        (void)scratch_B_f32;
-        (void)scratch_C_f32;
+    if (A_reordered != nullptr && gcta_cpu_has_aocl_s8_gemm()) {
         aocl_gemm_u8s8s32os32('r', 'n', 't',
                               cols, rows, K,
                               1,
@@ -1186,40 +1944,43 @@ inline void gcta_syrk_u8s8s32_lower_kmajor_nt_beta(
     int32_t* C, gcta_blas_int ldc,
     int32_t beta,
     std::vector<float>& scratch_A_f32,
-    std::vector<float>& scratch_C_f32)
+    std::vector<float>& scratch_C_f32,
+    gcta_blas_int diag_block = 1024)
 {
     if (cols <= 0 || K <= 0) return;
 #if GCTA_HAS_AOCL_S8_GEMM
-    (void)scratch_A_f32;
-    (void)scratch_C_f32;
-    constexpr gcta_blas_int kDiagBlock = 1024;
-    for (gcta_blas_int j = 0; j < cols; j += kDiagBlock) {
-        const gcta_blas_int jb = std::min(kDiagBlock, cols - j);
-        const int8_t* A_j = A_kmajor + static_cast<size_t>(j) * ldK;
-        // Diagonal jb x jb sub-tile
-        aocl_gemm_u8s8s32os32('r', 'n', 't',
-                              jb, jb, K,
-                              1,
-                              reinterpret_cast<const uint8_t*>(A_j), ldK, 'n',
-                              A_j, ldK, 'n',
-                              beta,
-                              C + j + static_cast<size_t>(j) * ldc, ldc,
-                              nullptr);
-        // Below-diagonal (cols - (j + jb)) x jb rectangular panel (strictly lower triangle)
-        const gcta_blas_int rem = cols - (j + jb);
-        if (rem > 0) {
-            const int8_t* A_below = A_kmajor + static_cast<size_t>(j + jb) * ldK;
+    if (gcta_cpu_has_aocl_s8_gemm()) {
+        const gcta_blas_int kDiagBlock = std::max<gcta_blas_int>(64, diag_block);
+        for (gcta_blas_int j = 0; j < cols; j += kDiagBlock) {
+            const gcta_blas_int jb = std::min(kDiagBlock, cols - j);
+            const int8_t* A_j = A_kmajor + static_cast<size_t>(j) * ldK;
+            // Diagonal jb x jb sub-tile
             aocl_gemm_u8s8s32os32('r', 'n', 't',
-                                  jb, rem, K,
+                                  jb, jb, K,
                                   1,
                                   reinterpret_cast<const uint8_t*>(A_j), ldK, 'n',
-                                  A_below, ldK, 'n',
+                                  A_j, ldK, 'n',
                                   beta,
-                                  C + (j + jb) + static_cast<size_t>(j) * ldc, ldc,
+                                  C + j + static_cast<size_t>(j) * ldc, ldc,
                                   nullptr);
+            // Below-diagonal (cols - (j + jb)) x jb rectangular panel (strictly lower triangle)
+            const gcta_blas_int rem = cols - (j + jb);
+            if (rem > 0) {
+                const int8_t* A_below = A_kmajor + static_cast<size_t>(j + jb) * ldK;
+                aocl_gemm_u8s8s32os32('r', 'n', 't',
+                                      jb, rem, K,
+                                      1,
+                                      reinterpret_cast<const uint8_t*>(A_j), ldK, 'n',
+                                      A_below, ldK, 'n',
+                                      beta,
+                                      C + (j + jb) + static_cast<size_t>(j) * ldc, ldc,
+                                      nullptr);
+            }
         }
+        return;
     }
-#else
+#endif
+    (void)diag_block;
     constexpr gcta_blas_int kMaxTile = 4096;
     std::vector<float> scratch_B_f32;
     for (gcta_blas_int j0 = 0; j0 < cols; j0 += kMaxTile) {
@@ -1304,7 +2065,196 @@ inline void gcta_syrk_u8s8s32_lower_kmajor_nt_beta(
             }
         }
     }
+}
+
+// Compute C(rows x cols, row-major, leading dim ldc >= cols) =
+//   beta * C + A_kmajor(rows x K, ldK) * B_kmajor(cols x K, ldK)^T
+// where A_kmajor and B_kmajor store K markers contiguously per sample in {0, 1, 2}
+// (row-major with stride ldK >= K).
+// Under AOCL VNNI (GCTA_HAS_AOCL_S8_GEMM), dispatches directly with M=rows and
+// N=cols so N sits in BLIS/DLP's outermost JC loop and M x NC C-slabs stay L3-resident.
+inline void gcta_gemm_u8s8s32_kmajor_nt_rowmajor_beta(
+    gcta_blas_int rows, gcta_blas_int cols, gcta_blas_int K,
+    const int8_t* A_kmajor, gcta_blas_int ldK,
+    const int8_t* B_kmajor,
+    int32_t* C, gcta_blas_int ldc,
+    int32_t beta,
+    std::vector<float>& scratch_A_f32,
+    std::vector<float>& scratch_B_f32,
+    std::vector<float>& scratch_C_f32)
+{
+    if (rows <= 0 || cols <= 0 || K <= 0) return;
+    if (gcta_gpu::has_int8_imma() &&
+        static_cast<size_t>(rows) * static_cast<size_t>(cols) * static_cast<size_t>(K) >= (1ULL << 26)) {
+        if (gcta_gpu::gemm_u8s8s32_kmajor_nt_rowmajor_host(rows, cols, K, A_kmajor, ldK, B_kmajor, C, ldc, beta)) {
+            return;
+        }
+    }
+#if GCTA_HAS_AOCL_S8_GEMM
+    if (gcta_cpu_has_aocl_s8_gemm()) {
+        aocl_gemm_u8s8s32os32('r', 'n', 't',
+                              rows, cols, K,
+                              1,
+                              reinterpret_cast<const uint8_t*>(A_kmajor), ldK, 'n',
+                              B_kmajor, ldK, 'n',
+                              beta,
+                              C, ldc,
+                              nullptr);
+        return;
+    }
 #endif
+    constexpr gcta_blas_int kMaxTile = 4096;
+    for (gcta_blas_int r0 = 0; r0 < rows; r0 += kMaxTile) {
+        const gcta_blas_int rb = std::min(kMaxTile, rows - r0);
+        const size_t size_A = static_cast<size_t>(rb) * static_cast<size_t>(K);
+        if (scratch_A_f32.size() < size_A) scratch_A_f32.resize(size_A);
+        #pragma omp parallel for schedule(static)
+        for (gcta_blas_int r = 0; r < rb; ++r) {
+            const int8_t* src = A_kmajor + static_cast<size_t>(r0 + r) * ldK;
+            float* dst = scratch_A_f32.data() + static_cast<size_t>(r) * K;
+            for (gcta_blas_int k = 0; k < K; ++k) {
+                dst[k] = static_cast<float>(src[k]);
+            }
+        }
+        for (gcta_blas_int c0 = 0; c0 < cols; c0 += kMaxTile) {
+            const gcta_blas_int cb = std::min(kMaxTile, cols - c0);
+            const size_t size_B = static_cast<size_t>(cb) * static_cast<size_t>(K);
+            if (scratch_B_f32.size() < size_B) scratch_B_f32.resize(size_B);
+            #pragma omp parallel for schedule(static)
+            for (gcta_blas_int c = 0; c < cb; ++c) {
+                const int8_t* src = B_kmajor + static_cast<size_t>(c0 + c) * ldK;
+                float* dst = scratch_B_f32.data() + static_cast<size_t>(c) * K;
+                for (gcta_blas_int k = 0; k < K; ++k) {
+                    dst[k] = static_cast<float>(src[k]);
+                }
+            }
+            const size_t size_C = static_cast<size_t>(rb) * static_cast<size_t>(cb);
+            if (scratch_C_f32.size() < size_C) scratch_C_f32.resize(size_C);
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                        rb, cb, K,
+                        1.0f,
+                        scratch_A_f32.data(), K,
+                        scratch_B_f32.data(), K,
+                        0.0f,
+                        scratch_C_f32.data(), cb);
+            #pragma omp parallel for schedule(static)
+            for (gcta_blas_int r = 0; r < rb; ++r) {
+                const float* src = scratch_C_f32.data() + static_cast<size_t>(r) * cb;
+                int32_t* dst = C + static_cast<size_t>(r0 + r) * ldc + c0;
+                if (beta == 0) {
+                    for (gcta_blas_int c = 0; c < cb; ++c) {
+                        dst[c] = static_cast<int32_t>(src[c]);
+                    }
+                } else if (beta == 1) {
+                    for (gcta_blas_int c = 0; c < cb; ++c) {
+                        dst[c] += static_cast<int32_t>(src[c]);
+                    }
+                } else {
+                    for (gcta_blas_int c = 0; c < cb; ++c) {
+                        dst[c] = beta * dst[c] + static_cast<int32_t>(src[c]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Compute the lower triangle of C(dim x dim, row-major, leading dim ldc >= dim) =
+//   beta * C + A_kmajor(dim x K, ldK) * A_kmajor(dim x K, ldK)^T
+// where A_kmajor stores K markers contiguously per sample in {0, 1, 2}.
+inline void gcta_syrk_u8s8s32_lower_kmajor_nt_rowmajor_beta(
+    gcta_blas_int dim, gcta_blas_int K,
+    const int8_t* A_kmajor, gcta_blas_int ldK,
+    int32_t* C, gcta_blas_int ldc,
+    int32_t beta,
+    std::vector<float>& scratch_A_f32,
+    std::vector<float>& scratch_B_f32,
+    std::vector<float>& scratch_C_f32,
+    gcta_blas_int diag_block = 1024)
+{
+    if (dim <= 0 || K <= 0) return;
+#if GCTA_HAS_AOCL_S8_GEMM
+    if (gcta_cpu_has_aocl_s8_gemm()) {
+        const gcta_blas_int kDiagBlock = std::max<gcta_blas_int>(64, diag_block);
+        for (gcta_blas_int j = 0; j < dim; j += kDiagBlock) {
+            const gcta_blas_int jb = std::min(kDiagBlock, dim - j);
+            const int8_t* A_j = A_kmajor + static_cast<size_t>(j) * ldK;
+            aocl_gemm_u8s8s32os32('r', 'n', 't',
+                                  jb, jb, K,
+                                  1,
+                                  reinterpret_cast<const uint8_t*>(A_j), ldK, 'n',
+                                  A_j, ldK, 'n',
+                                  beta,
+                                  C + static_cast<size_t>(j) * ldc + j, ldc,
+                                  nullptr);
+            const gcta_blas_int rem = dim - (j + jb);
+            if (rem > 0) {
+                const int8_t* A_below = A_kmajor + static_cast<size_t>(j + jb) * ldK;
+                aocl_gemm_u8s8s32os32('r', 'n', 't',
+                                      rem, jb, K,
+                                      1,
+                                      reinterpret_cast<const uint8_t*>(A_below), ldK, 'n',
+                                      A_j, ldK, 'n',
+                                      beta,
+                                      C + static_cast<size_t>(j + jb) * ldc + j, ldc,
+                                      nullptr);
+            }
+        }
+        return;
+    }
+#endif
+    (void)diag_block;
+    constexpr gcta_blas_int kMaxTile = 4096;
+    for (gcta_blas_int j0 = 0; j0 < dim; j0 += kMaxTile) {
+        const gcta_blas_int jb = std::min(kMaxTile, dim - j0);
+        const size_t size_Aj = static_cast<size_t>(jb) * static_cast<size_t>(K);
+        if (scratch_A_f32.size() < size_Aj) scratch_A_f32.resize(size_Aj);
+        #pragma omp parallel for schedule(static)
+        for (gcta_blas_int r = 0; r < jb; ++r) {
+            const int8_t* src = A_kmajor + static_cast<size_t>(j0 + r) * ldK;
+            float* dst = scratch_A_f32.data() + static_cast<size_t>(r) * K;
+            for (gcta_blas_int k = 0; k < K; ++k) {
+                dst[k] = static_cast<float>(src[k]);
+            }
+        }
+        const size_t size_Cdiag = static_cast<size_t>(jb) * static_cast<size_t>(jb);
+        if (scratch_C_f32.size() < size_Cdiag) scratch_C_f32.resize(size_Cdiag);
+        cblas_ssyrk(CblasRowMajor, CblasLower, CblasNoTrans,
+                    jb, K,
+                    1.0f,
+                    scratch_A_f32.data(), K,
+                    0.0f,
+                    scratch_C_f32.data(), jb);
+        #pragma omp parallel for schedule(guided)
+        for (gcta_blas_int r = 0; r < jb; ++r) {
+            const float* src = scratch_C_f32.data() + static_cast<size_t>(r) * jb;
+            int32_t* dst = C + static_cast<size_t>(j0 + r) * ldc + j0;
+            const gcta_blas_int len = r + 1;
+            if (beta == 0) {
+                for (gcta_blas_int c = 0; c < len; ++c) {
+                    dst[c] = static_cast<int32_t>(src[c]);
+                }
+            } else if (beta == 1) {
+                for (gcta_blas_int c = 0; c < len; ++c) {
+                    dst[c] += static_cast<int32_t>(src[c]);
+                }
+            } else {
+                for (gcta_blas_int c = 0; c < len; ++c) {
+                    dst[c] = beta * dst[c] + static_cast<int32_t>(src[c]);
+                }
+            }
+        }
+        const gcta_blas_int rem = dim - (j0 + jb);
+        if (rem > 0) {
+            gcta_gemm_u8s8s32_kmajor_nt_rowmajor_beta(
+                rem, jb, K,
+                A_kmajor + static_cast<size_t>(j0 + jb) * ldK, ldK,
+                A_kmajor + static_cast<size_t>(j0) * ldK,
+                C + static_cast<size_t>(j0 + jb) * ldc + j0, ldc,
+                beta,
+                scratch_A_f32, scratch_B_f32, scratch_C_f32);
+        }
+    }
 }
 
 inline void gcta_syrk_s8s8s32_lower_kmajor_nt(
@@ -1356,6 +2306,81 @@ inline void gcta_bf16_to_f32(const uint16_t* src, float* dst, size_t n) noexcept
     }
 }
 
+// Convert n float32 values to IEEE binary16 (FP16, stored as uint16_t bit patterns)
+// with Round-to-Nearest-Even (RNE), subnormal support, and Inf/qNaN preservation.
+inline void gcta_f32_to_fp16_rne(const float* src, uint16_t* dst, size_t n) noexcept {
+    if (n == 0) return;
+#if GCTA_CPU_x86 && (defined(__GNUC__) || defined(__clang__))
+  #if defined(__F16C__)
+    gcta_cpu_detail::f32_to_fp16_rne_f16c(src, dst, n);
+  #else
+    static const bool has_f16c = __builtin_cpu_supports("avx") && __builtin_cpu_supports("f16c");
+    if (has_f16c) {
+        gcta_cpu_detail::f32_to_fp16_rne_f16c(src, dst, n);
+        return;
+    }
+    for (size_t i = 0; i < n; ++i) dst[i] = gcta_cpu_detail::f32_to_fp16_rne_one_scalar(src[i]);
+  #endif
+#elif GCTA_CPU_ARM
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        vst1_u16(dst + i, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(src + i))));
+    }
+    for (; i < n; ++i) dst[i] = gcta_cpu_detail::f32_to_fp16_rne_one_scalar(src[i]);
+#else
+    for (size_t i = 0; i < n; ++i) dst[i] = gcta_cpu_detail::f32_to_fp16_rne_one_scalar(src[i]);
+#endif
+}
+
+// Convert n IEEE binary16 (FP16, uint16_t bit patterns) values to float32.
+inline void gcta_fp16_to_f32(const uint16_t* src, float* dst, size_t n) noexcept {
+    if (n == 0) return;
+#if GCTA_CPU_x86 && (defined(__GNUC__) || defined(__clang__))
+  #if defined(__F16C__)
+    gcta_cpu_detail::fp16_to_f32_f16c(src, dst, n);
+  #else
+    static const bool has_f16c = __builtin_cpu_supports("avx") && __builtin_cpu_supports("f16c");
+    if (has_f16c) {
+        gcta_cpu_detail::fp16_to_f32_f16c(src, dst, n);
+        return;
+    }
+    for (size_t i = 0; i < n; ++i) dst[i] = gcta_cpu_detail::fp16_to_f32_one_scalar(src[i]);
+  #endif
+#elif GCTA_CPU_ARM
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        vst1q_f32(dst + i, vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(src + i))));
+    }
+    for (; i < n; ++i) dst[i] = gcta_cpu_detail::fp16_to_f32_one_scalar(src[i]);
+#else
+    for (size_t i = 0; i < n; ++i) dst[i] = gcta_cpu_detail::fp16_to_f32_one_scalar(src[i]);
+#endif
+}
+
+namespace gcta_cpu_detail {
+
+inline bool& prepacked_16_is_fp16_tls() noexcept {
+    thread_local bool v = false;
+    return v;
+}
+
+class ScopedPrepacked16IsFp16 {
+public:
+    explicit ScopedPrepacked16IsFp16(bool is_fp16) noexcept
+        : prev_(prepacked_16_is_fp16_tls()) {
+        prepacked_16_is_fp16_tls() = is_fp16;
+    }
+    ~ScopedPrepacked16IsFp16() {
+        prepacked_16_is_fp16_tls() = prev_;
+    }
+    ScopedPrepacked16IsFp16(const ScopedPrepacked16IsFp16&) = delete;
+    ScopedPrepacked16IsFp16& operator=(const ScopedPrepacked16IsFp16&) = delete;
+private:
+    bool prev_;
+};
+
+}  // namespace gcta_cpu_detail
+
 // Compute column-major C_f32(m x n, ldc) = alpha * opA(A_bf16) * opB(B_bf16) + beta * C_f32
 // where transA, transB are 'N'/'n' or 'T'/'t'.
 // Under GCTA_HAS_AOCL_BF16_GEMM, dispatches directly to Zen 4 AVX-512 BF16
@@ -1394,24 +2419,27 @@ inline void gcta_gemm_bf16bf16f32_colmajor(
     const bool tB = (transB == 'T' || transB == 't');
 
 #if GCTA_HAS_AOCL_BF16_GEMM
-    using Traits = gcta_cpu_detail::AoclGemm17Traits<decltype(&aocl_gemm_bf16bf16f32of32)>;
-    using a_ptr_t = typename Traits::a_ptr_t;
-    using b_ptr_t = typename Traits::b_ptr_t;
-    static_assert(sizeof(std::remove_cv_t<std::remove_pointer_t<a_ptr_t>>) == sizeof(uint16_t),
-                  "aocl_gemm_bf16bf16f32of32 A element size must be 2 bytes");
-    static_assert(sizeof(std::remove_cv_t<std::remove_pointer_t<b_ptr_t>>) == sizeof(uint16_t),
-                  "aocl_gemm_bf16bf16f32of32 B element size must be 2 bytes");
-    aocl_gemm_bf16bf16f32of32('r',
-                              tB ? 't' : 'n',
-                              tA ? 't' : 'n',
-                              n, m, k,
-                              alpha,
-                              reinterpret_cast<a_ptr_t>(B_bf16), ldb, 'n',
-                              reinterpret_cast<b_ptr_t>(A_bf16), lda, 'n',
-                              beta,
-                              C_f32, ldc,
-                              nullptr);
-#else
+    if (gcta_cpu_has_aocl_bf16_gemm()) {
+        using Traits = gcta_cpu_detail::AoclGemm17Traits<decltype(&aocl_gemm_bf16bf16f32of32)>;
+        using a_ptr_t = typename Traits::a_ptr_t;
+        using b_ptr_t = typename Traits::b_ptr_t;
+        static_assert(sizeof(std::remove_cv_t<std::remove_pointer_t<a_ptr_t>>) == sizeof(uint16_t),
+                      "aocl_gemm_bf16bf16f32of32 A element size must be 2 bytes");
+        static_assert(sizeof(std::remove_cv_t<std::remove_pointer_t<b_ptr_t>>) == sizeof(uint16_t),
+                      "aocl_gemm_bf16bf16f32of32 B element size must be 2 bytes");
+        aocl_gemm_bf16bf16f32of32('r',
+                                  tB ? 't' : 'n',
+                                  tA ? 't' : 'n',
+                                  n, m, k,
+                                  alpha,
+                                  reinterpret_cast<a_ptr_t>(B_bf16), ldb, 'n',
+                                  reinterpret_cast<b_ptr_t>(A_bf16), lda, 'n',
+                                  beta,
+                                  C_f32, ldc,
+                                  nullptr);
+        return;
+    }
+#endif
     constexpr gcta_blas_int kBlock = 2048;
     constexpr gcta_blas_int mBlock = 4096;
     constexpr gcta_blas_int nBlock = 4096;
@@ -1486,7 +2514,6 @@ inline void gcta_gemm_bf16bf16f32_colmajor(
             }
         }
     }
-#endif
 }
 
 inline void gcta_gemm_bf16bf16f32_colmajor(

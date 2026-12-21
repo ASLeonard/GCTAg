@@ -5,15 +5,23 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <exception>
 #include <mutex>
 #include <stdexcept>
@@ -311,6 +319,8 @@ public:
         fd_ = -1;
         finished_ = true;
         held_slot_ = -1;
+        slots_[0].reset();
+        slots_[1].reset();
         if (failed_) {
             std::rethrow_exception(io_error_);
         }
@@ -421,8 +431,9 @@ private:
 class AsyncSeqReader {
 public:
     AsyncSeqReader(int fd, std::string path, off_t start_off, uint64_t total_bytes,
-                   size_t slot_bytes, bool take_ownership = false)
-        : fd_(fd), path_(std::move(path)), owns_fd_(take_ownership)
+                   size_t slot_bytes, bool take_ownership = false, int read_threads = 0)
+        : fd_(fd), path_(std::move(path)), owns_fd_(take_ownership),
+          requested_read_threads_(read_threads)
     {
         if (fd_ < 0) {
             throw std::runtime_error("AsyncSeqReader: invalid file descriptor for [" + path_ + "].");
@@ -438,8 +449,9 @@ public:
     }
 
     AsyncSeqReader(int fd, std::string path, std::vector<std::pair<off_t, size_t>> chunks,
-                   size_t max_slot_bytes = 0, bool take_ownership = false)
-        : fd_(fd), path_(std::move(path)), owns_fd_(take_ownership), chunks_(std::move(chunks))
+                   size_t max_slot_bytes = 0, bool take_ownership = false, int read_threads = 0)
+        : fd_(fd), path_(std::move(path)), owns_fd_(take_ownership),
+          requested_read_threads_(read_threads), chunks_(std::move(chunks))
     {
         if (fd_ < 0) {
             throw std::runtime_error("AsyncSeqReader: invalid file descriptor for [" + path_ + "].");
@@ -483,7 +495,7 @@ public:
         ring_head_ = (ring_head_ + 1) & 1;
         --ring_count_;
         held_slot_ = slot;
-        data = slots_[static_cast<size_t>(slot)].data();
+        data = slots_[static_cast<size_t>(slot)].data() + slot_data_off_[static_cast<size_t>(slot)];
         len = slot_len_[static_cast<size_t>(slot)];
         return true;
     }
@@ -509,27 +521,129 @@ public:
             reader_.join();
         }
         held_slot_ = -1;
+        direct_active_.store(false, std::memory_order_relaxed);
+        if (direct_fd_ >= 0) {
+            ::close(direct_fd_);
+            direct_fd_ = -1;
+        }
         if (owns_fd_ && fd_ >= 0) {
             ::close(fd_);
         }
         fd_ = -1;
+        slots_[0].reset();
+        slots_[1].reset();
+        slot_data_off_ = {0, 0};
+        chunks_.clear();
+        chunks_.shrink_to_fit();
     }
 
     int fd() const noexcept { return fd_; }
     const std::string& path() const noexcept { return path_; }
+    bool using_direct_io() const noexcept { return direct_active_.load(std::memory_order_relaxed); }
+    int active_read_threads() const noexcept {
+        return direct_active_.load(std::memory_order_relaxed) ? direct_threads_ : 1;
+    }
 
 private:
+    static bool is_file_mostly_page_cached(int fd, uint64_t start_off, uint64_t end_off) noexcept {
+#if defined(__linux__)
+        if (fd < 0 || end_off <= start_off) return false;
+        const long raw_ps = ::sysconf(_SC_PAGESIZE);
+        if (raw_ps <= 0) return false;
+        const uint64_t ps = static_cast<uint64_t>(raw_ps);
+        const uint64_t p_beg = start_off / ps;
+        const uint64_t p_end = (end_off - 1ULL) / ps;
+        const uint64_t n_pages = (p_end >= p_beg) ? (p_end - p_beg + 1ULL) : 0ULL;
+        if (n_pages == 0) return false;
+
+        constexpr uint64_t kSamples = 64ULL;
+        const uint64_t n_probe = std::min<uint64_t>(kSamples, n_pages);
+        uint64_t resident = 0;
+        for (uint64_t i = 0; i < n_probe; ++i) {
+            const uint64_t p_idx = (n_probe <= 1)
+                ? p_beg
+                : (p_beg + (i * (n_pages - 1ULL)) / (n_probe - 1ULL));
+            const off_t off = static_cast<off_t>(p_idx * ps);
+            void* mapped = ::mmap(nullptr, static_cast<size_t>(ps), PROT_READ, MAP_SHARED, fd, off);
+            if (mapped == MAP_FAILED) return false;
+            unsigned char vec = 0;
+            const int rc = ::mincore(mapped, static_cast<size_t>(ps), &vec);
+            (void)::munmap(mapped, static_cast<size_t>(ps));
+            if (rc != 0) return false;
+            if ((vec & 1u) != 0u) ++resident;
+        }
+        return resident * 5ULL >= n_probe * 4ULL;  // >= 80% cached
+#else
+        (void)fd;
+        (void)start_off;
+        (void)end_off;
+        return false;
+#endif
+    }
+
     void init_slots_and_start(size_t max_slot_bytes) {
         if (chunks_.empty()) {
             eof_ = true;
             return;
         }
-        const size_t cap = std::max<size_t>(1, max_slot_bytes);
+        const size_t cap = std::max<size_t>(1, max_slot_bytes) + 8192ULL;
         try {
+#if defined(__linux__) && defined(O_DIRECT)
+            uint64_t total_read_bytes = 0;
+            uint64_t min_off = std::numeric_limits<uint64_t>::max();
+            uint64_t max_end = 0;
+            for (const auto& c : chunks_) {
+                total_read_bytes += static_cast<uint64_t>(c.second);
+                const uint64_t cbeg = static_cast<uint64_t>(std::max<off_t>(0, c.first));
+                const uint64_t cend = cbeg + static_cast<uint64_t>(c.second);
+                min_off = std::min(min_off, cbeg);
+                max_end = std::max(max_end, cend);
+            }
+            const char* const dio_env = std::getenv("GCTA_IO_DIRECT");
+            bool allow_direct = (dio_env == nullptr || std::strcmp(dio_env, "0") != 0);
+            if (allow_direct && dio_env == nullptr &&
+                total_read_bytes >= (64ULL << 20) && max_end > min_off &&
+                is_file_mostly_page_cached(fd_, min_off, max_end)) {
+                allow_direct = false;
+            }
+            if (allow_direct && total_read_bytes >= (64ULL << 20) && !path_.empty()) {
+                int hw_threads = 1;
+#ifdef _OPENMP
+                hw_threads = std::max(1, omp_get_max_threads());
+#else
+                hw_threads = static_cast<int>(std::max<unsigned>(1u, std::thread::hardware_concurrency()));
+#endif
+                if (requested_read_threads_ > 0) {
+                    direct_threads_ = std::clamp(requested_read_threads_, 1, 32);
+                } else if (const char* rt_env = std::getenv("GCTA_IO_READ_THREADS");
+                           rt_env != nullptr && *rt_env != '\0') {
+                    const int env_rt = std::atoi(rt_env);
+                    direct_threads_ = (env_rt > 0)
+                        ? std::clamp(env_rt, 1, 32)
+                        : auto_direct_io_threads(hw_threads);
+                } else {
+                    direct_threads_ = auto_direct_io_threads(hw_threads);
+                }
+                int dflags = O_RDONLY | O_DIRECT;
+#ifdef O_CLOEXEC
+                dflags |= O_CLOEXEC;
+#endif
+                const int dfd = ::open(path_.c_str(), dflags);
+                if (dfd >= 0) {
+                    direct_fd_ = dfd;
+                    direct_active_.store(true, std::memory_order_relaxed);
+                }
+            }
+#endif
             slots_[0].resize(cap);
             slots_[1].resize(cap);
             reader_ = std::jthread([this](std::stop_token st) { reader_loop(st); });
         } catch (...) {
+            direct_active_.store(false, std::memory_order_relaxed);
+            if (direct_fd_ >= 0) {
+                ::close(direct_fd_);
+                direct_fd_ = -1;
+            }
             if (owns_fd_ && fd_ >= 0) {
                 ::close(fd_);
             }
@@ -541,6 +655,165 @@ private:
 
     void reader_loop(std::stop_token st) {
         try {
+#if defined(__linux__) && defined(O_DIRECT)
+            struct DirectPool {
+                int direct_fd = -1;
+                std::string path;
+                std::stop_token st;
+                int num_workers = 0;
+
+                std::mutex mu;
+                std::condition_variable cv_work;
+                std::condition_variable cv_done;
+                uint64_t gen = 0;
+                int active = 0;
+                bool shutdown = false;
+
+                char* job_buf = nullptr;
+                uint64_t job_r_beg = 0;
+                uint64_t job_f_end = 0;
+                uint64_t job_mid_beg = 0;
+                uint64_t job_first_aligned = 0;
+                uint64_t job_r_end_aligned = 0;
+                uint64_t job_num_tasks = 0;
+                std::atomic<uint64_t> job_next_task{0};
+                std::vector<std::exception_ptr> job_errs;
+                std::vector<std::jthread> workers;
+
+                DirectPool(int dfd, const std::string& p, std::stop_token stop_tok)
+                    : direct_fd(dfd), path(p), st(stop_tok) {}
+
+                ~DirectPool() noexcept {
+                    {
+                        std::lock_guard<std::mutex> lock(mu);
+                        shutdown = true;
+                        ++gen;
+                    }
+                    cv_work.notify_all();
+                    workers.clear();
+                }
+
+                void ensure_workers(int W) {
+                    if (num_workers > 0 || W <= 1) return;
+                    num_workers = W;
+                    job_errs.resize(static_cast<size_t>(W));
+                    workers.reserve(static_cast<size_t>(W - 1));
+                    for (int k = 1; k < W; ++k) {
+                        workers.emplace_back([this, k]() { worker_loop(k); });
+                    }
+                }
+
+                void read_slice(uint64_t s_beg, uint64_t s_end) const {
+                    constexpr uint64_t kDioAlign = 4096ULL;
+                    constexpr uint64_t kMaxDirectChunk = 64ULL << 20;
+                    const uint64_t need_end = std::min(s_end, job_f_end);
+                    uint64_t cur = s_beg;
+                    while (cur < need_end && !st.stop_requested()) {
+                        const size_t chunk = static_cast<size_t>(std::min<uint64_t>(kMaxDirectChunk, s_end - cur));
+                        char* const dst = job_buf + static_cast<size_t>(cur - job_r_beg);
+                        const ssize_t r = ::pread(direct_fd, dst, chunk, static_cast<off_t>(cur));
+                        if (r < 0) {
+                            if (errno == EINTR) continue;
+                            throw std::runtime_error("pread(O_DIRECT) failed on [" + path + "]: " + std::string(std::strerror(errno)));
+                        }
+                        if (r == 0) {
+                            throw std::runtime_error("unexpected EOF in pread(O_DIRECT) on [" + path + "].");
+                        }
+                        if ((static_cast<uint64_t>(r) & (kDioAlign - 1ULL)) != 0 &&
+                            cur + static_cast<uint64_t>(r) < need_end) {
+                            throw std::runtime_error("unaligned short pread(O_DIRECT) on [" + path + "].");
+                        }
+                        cur += static_cast<uint64_t>(r);
+                    }
+                }
+
+                void execute_tasks(int wid) {
+                    constexpr uint64_t kWorkUnitBytes = 16ULL << 20;
+                    try {
+                        while (!st.stop_requested()) {
+                            const uint64_t t = job_next_task.fetch_add(1ULL, std::memory_order_relaxed);
+                            if (t >= job_num_tasks) break;
+                            const uint64_t sb = (t == 0)
+                                ? job_mid_beg
+                                : (job_first_aligned + (t - 1ULL) * kWorkUnitBytes);
+                            const uint64_t se = (t == 0)
+                                ? job_first_aligned
+                                : std::min<uint64_t>(job_r_end_aligned, sb + kWorkUnitBytes);
+                            if (sb < se) {
+                                read_slice(sb, se);
+                            }
+                        }
+                    } catch (...) {
+                        job_errs[static_cast<size_t>(wid)] = std::current_exception();
+                    }
+                }
+
+                void worker_loop(int wid) {
+                    uint64_t seen_gen = 0;
+                    for (;;) {
+                        {
+                            std::unique_lock<std::mutex> lock(mu);
+                            cv_work.wait(lock, [&]() { return shutdown || gen != seen_gen; });
+                            if (shutdown) return;
+                            seen_gen = gen;
+                        }
+                        execute_tasks(wid);
+                        {
+                            std::lock_guard<std::mutex> lock(mu);
+                            if (--active == 0) {
+                                cv_done.notify_one();
+                            }
+                        }
+                    }
+                }
+
+                void run_parallel(int W, char* buf, uint64_t r_beg, uint64_t f_end,
+                                  uint64_t mid_beg, uint64_t r_end_aligned) {
+                    constexpr uint64_t kWorkUnitBytes = 16ULL << 20;
+                    const uint64_t first_aligned = std::min<uint64_t>(
+                        r_end_aligned,
+                        ((mid_beg + kWorkUnitBytes - 1ULL) / kWorkUnitBytes) * kWorkUnitBytes);
+                    const uint64_t rem = (r_end_aligned > first_aligned) ? (r_end_aligned - first_aligned) : 0ULL;
+                    const uint64_t tail_tasks = (rem + kWorkUnitBytes - 1ULL) / kWorkUnitBytes;
+                    const uint64_t total_tasks = 1ULL + tail_tasks;
+
+                    const int eff_W = static_cast<int>(std::min<uint64_t>(static_cast<uint64_t>(W), total_tasks));
+                    if (eff_W <= 1) {
+                        job_buf = buf;
+                        job_r_beg = r_beg;
+                        job_f_end = f_end;
+                        read_slice(mid_beg, r_end_aligned);
+                        return;
+                    }
+
+                    ensure_workers(eff_W);
+                    std::fill(job_errs.begin(), job_errs.end(), nullptr);
+                    {
+                        std::lock_guard<std::mutex> lock(mu);
+                        job_buf = buf;
+                        job_r_beg = r_beg;
+                        job_f_end = f_end;
+                        job_mid_beg = mid_beg;
+                        job_first_aligned = first_aligned;
+                        job_r_end_aligned = r_end_aligned;
+                        job_num_tasks = total_tasks;
+                        job_next_task.store(0ULL, std::memory_order_relaxed);
+                        active = num_workers - 1;
+                        ++gen;
+                    }
+                    cv_work.notify_all();
+                    execute_tasks(0);
+                    {
+                        std::unique_lock<std::mutex> lock(mu);
+                        cv_done.wait(lock, [&]() { return active == 0; });
+                    }
+                    for (const std::exception_ptr& e : job_errs) {
+                        if (e) std::rethrow_exception(e);
+                    }
+                }
+            };
+            DirectPool direct_pool(direct_fd_, path_, st);
+#endif
             for (size_t idx = 0; idx < chunks_.size() && !st.stop_requested(); ++idx) {
                 const int slot = static_cast<int>(idx & 1u);
                 {
@@ -550,14 +823,80 @@ private:
                     slot_busy_[static_cast<size_t>(slot)] = true;
                 }
                 const auto [off, nbytes] = chunks_[idx];
-                if (nbytes > slots_[static_cast<size_t>(slot)].size()) {
-                    slots_[static_cast<size_t>(slot)].resize(nbytes);
+                size_t data_off = 0;
+                bool read_done = false;
+#if defined(__linux__) && defined(O_DIRECT)
+                if (direct_fd_ >= 0 && nbytes > 0) {
+                    constexpr size_t kDioAlign       = 4096ULL;
+                    constexpr size_t kMinDirectBytes = 32ULL << 20;
+
+                    const uint64_t file_off = static_cast<uint64_t>(off);
+                    const uint64_t R_beg = file_off & ~static_cast<uint64_t>(kDioAlign - 1ULL);
+                    const size_t lead_skip = static_cast<size_t>(file_off - R_beg);
+                    const uint64_t F_end = file_off + static_cast<uint64_t>(nbytes);
+                    const uint64_t R_end_aligned =
+                        (F_end + static_cast<uint64_t>(kDioAlign - 1ULL)) & ~static_cast<uint64_t>(kDioAlign - 1ULL);
+                    const size_t read_len = static_cast<size_t>(R_end_aligned - R_beg);
+                    if (slots_[static_cast<size_t>(slot)].size() < read_len) {
+                        slots_[static_cast<size_t>(slot)].resize(read_len);
+                    }
+                    char* const buf = slots_[static_cast<size_t>(slot)].data();
+
+                    uint64_t mid_beg = R_beg;
+                    bool ok_direct = true;
+                    if (!direct_probed_) {
+                        ssize_t probe_r = -1;
+                        do {
+                            probe_r = ::pread(direct_fd_, buf, kDioAlign, static_cast<off_t>(R_beg));
+                        } while (probe_r < 0 && errno == EINTR);
+                        if (probe_r < 0) {
+                            if (errno == EINVAL || errno == EOPNOTSUPP || errno == EPERM) {
+                                direct_active_.store(false, std::memory_order_relaxed);
+                                ::close(direct_fd_);
+                                direct_fd_ = -1;
+                                direct_pool.direct_fd = -1;
+                                ok_direct = false;
+                            } else {
+                                throw std::runtime_error("pread(O_DIRECT) probe failed on [" + path_ + "]: " + std::string(std::strerror(errno)));
+                            }
+                        } else if (probe_r == 0) {
+                            throw std::runtime_error("unexpected EOF reading [" + path_ + "].");
+                        } else {
+                            mid_beg = R_beg + static_cast<uint64_t>(probe_r);
+                            if (static_cast<size_t>(probe_r) != kDioAlign && mid_beg < F_end) {
+                                direct_active_.store(false, std::memory_order_relaxed);
+                                ::close(direct_fd_);
+                                direct_fd_ = -1;
+                                direct_pool.direct_fd = -1;
+                                ok_direct = false;
+                            } else {
+                                direct_probed_ = true;
+                            }
+                        }
+                    }
+
+                    if (ok_direct) {
+                        const uint64_t mid_bytes = (R_end_aligned > mid_beg) ? (R_end_aligned - mid_beg) : 0ULL;
+                        if (mid_bytes > 0 && mid_beg < F_end) {
+                            const int W = (mid_bytes >= kMinDirectBytes) ? std::clamp(direct_threads_, 1, 32) : 1;
+                            direct_pool.run_parallel(W, buf, R_beg, F_end, mid_beg, R_end_aligned);
+                        }
+                        data_off = lead_skip;
+                        read_done = true;
+                    }
                 }
-                if (nbytes > 0) {
-                    read_exact_at_throwing(fd_, slots_[static_cast<size_t>(slot)].data(), nbytes, off, path_);
+#endif
+                if (!read_done) {
+                    if (nbytes > slots_[static_cast<size_t>(slot)].size()) {
+                        slots_[static_cast<size_t>(slot)].resize(nbytes);
+                    }
+                    if (nbytes > 0) {
+                        read_exact_at_throwing(fd_, slots_[static_cast<size_t>(slot)].data(), nbytes, off, path_);
+                    }
                 }
                 {
                     std::lock_guard<std::mutex> lock(mu_);
+                    slot_data_off_[static_cast<size_t>(slot)] = data_off;
                     slot_len_[static_cast<size_t>(slot)] = nbytes;
                     ring_[static_cast<size_t>(ring_tail_)] = slot;
                     ring_tail_ = (ring_tail_ + 1) & 1;
@@ -581,12 +920,18 @@ private:
     }
 
     int fd_ = -1;
+    int direct_fd_ = -1;
     std::string path_;
     bool owns_fd_ = false;
+    int requested_read_threads_ = 0;
+    int direct_threads_ = 1;
+    std::atomic<bool> direct_active_{false};
+    bool direct_probed_ = false;
     std::vector<std::pair<off_t, size_t>> chunks_;
 
-    std::array<AlignedRawBuffer<char, 64>, 2> slots_;
+    std::array<HugeAlignedBuffer<char, 4096>, 2> slots_;
     std::array<bool, 2> slot_busy_{false, false};
+    std::array<size_t, 2> slot_data_off_{0, 0};
     std::array<size_t, 2> slot_len_{0, 0};
     std::array<int, 2> ring_{0, 0};
     int ring_head_ = 0;

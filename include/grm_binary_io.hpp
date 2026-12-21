@@ -4,18 +4,27 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+#endif
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
@@ -26,6 +35,7 @@
 #include <omp.h>
 
 #include "chunked_grm_matvec.hpp"
+#include "gpu_cublaslt.hpp"
 #include "mem.hpp"
 #include "Pheno.h"
 #include "async_seq_io.hpp"
@@ -33,11 +43,139 @@
 
 namespace gcta_grm_io {
 
-// Default double-buffered sequential I/O slot size (64 MiB per slot = 128 MiB
-// total for 2 slots): 16-32x larger than Lustre/GPFS 1-4 MiB stripes while
-// keeping pipeline fill/drain latency negligible and bounce RAM bounded.
-inline constexpr size_t kDefaultGrmIoSlotBytes = 64ULL << 20;
-inline constexpr size_t kMaxAsyncGrmSlotBytes  = 128ULL << 20;
+// Default double-buffered sequential I/O slot size (256 MiB per slot = 512 MiB
+// total for 2 slots): matches kMaxAsyncGrmSlotBytes so bottom rows of large
+// GRMs keep plenty of rows per chunk across high core counts while keeping RAM bounded.
+inline constexpr size_t kDefaultGrmIoSlotBytes = 256ULL << 20;
+inline constexpr size_t kMaxAsyncGrmSlotBytes  = 256ULL << 20;
+
+enum class ChunkedReadMode : uint8_t { Auto = 0, Buffered = 1, Direct = 2 };
+
+struct ChunkedGrmReadConfig {
+    int read_threads = 0; // 0 = auto (clamp(compute_threads / 12, 1, 8))
+    ChunkedReadMode read_mode = ChunkedReadMode::Auto;
+};
+
+inline int resolve_chunked_read_threads(int requested, int compute_threads) noexcept {
+    if (requested > 0) return std::clamp(requested, 1, 16);
+    return std::clamp(std::max(1, compute_threads) / 12, 1, 8);
+}
+
+namespace detail {
+
+// 4 KiB-aligned (or 2 MiB-aligned direct anonymous mmap + MADV_HUGEPAGE on
+// Linux for buffers >= 16 MiB) reusable band buffer for ChunkedGrmReader.
+class BandSlab {
+public:
+    static constexpr size_t kMinAlign           = 4096ULL;
+    static constexpr size_t kHugeAlignThreshold = 16ULL << 20;
+    static constexpr size_t kHugeAlign          = 2ULL << 20;
+
+    BandSlab() noexcept = default;
+    ~BandSlab() { reset(); }
+
+    BandSlab(const BandSlab&) = delete;
+    BandSlab& operator=(const BandSlab&) = delete;
+
+    BandSlab(BandSlab&& o) noexcept
+        : ptr_(std::exchange(o.ptr_, nullptr)),
+          cap_(std::exchange(o.cap_, 0)),
+          mmap_bytes_(std::exchange(o.mmap_bytes_, 0)),
+          is_mmap_(std::exchange(o.is_mmap_, false)) {}
+
+    BandSlab& operator=(BandSlab&& o) noexcept {
+        if (this != &o) {
+            reset();
+            ptr_ = std::exchange(o.ptr_, nullptr);
+            cap_ = std::exchange(o.cap_, 0);
+            mmap_bytes_ = std::exchange(o.mmap_bytes_, 0);
+            is_mmap_ = std::exchange(o.is_mmap_, false);
+        }
+        return *this;
+    }
+
+    char* data() const noexcept { return ptr_; }
+    size_t capacity() const noexcept { return cap_; }
+
+    void reset() noexcept {
+        if (ptr_) {
+#ifdef __linux__
+            if (is_mmap_) {
+                (void)::munmap(static_cast<void*>(ptr_), mmap_bytes_);
+            } else {
+#if defined(__cpp_sized_deallocation)
+                ::operator delete(ptr_, cap_, std::align_val_t{kMinAlign});
+#else
+                ::operator delete(ptr_, std::align_val_t{kMinAlign});
+#endif
+            }
+#else
+#if defined(__cpp_sized_deallocation)
+            ::operator delete(ptr_, cap_, std::align_val_t{kMinAlign});
+#else
+            ::operator delete(ptr_, std::align_val_t{kMinAlign});
+#endif
+#endif
+            ptr_ = nullptr;
+        }
+        cap_ = 0;
+        mmap_bytes_ = 0;
+        is_mmap_ = false;
+    }
+
+    bool ensure(size_t need_bytes) noexcept {
+        if (need_bytes == 0) return true;
+        if (need_bytes <= cap_) return true;
+
+        reset();
+
+        void* p = nullptr;
+        size_t mapped_bytes = 0;
+        bool mapped = false;
+#ifdef __linux__
+        if (need_bytes >= kHugeAlignThreshold) {
+            if (need_bytes > std::numeric_limits<size_t>::max() - 4095ULL - kHugeAlign) {
+                return false;
+            }
+            const size_t aligned_bytes = (need_bytes + 4095ULL) & ~4095ULL;
+            void* const raw = ::mmap(
+                nullptr, aligned_bytes + kHugeAlign, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (raw == MAP_FAILED) return false;
+            const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw);
+            const uintptr_t aligned_addr = (raw_addr + (kHugeAlign - 1ULL)) & ~(kHugeAlign - 1ULL);
+            const size_t lead = static_cast<size_t>(aligned_addr - raw_addr);
+            const size_t tail = kHugeAlign - lead;
+            if (lead > 0) (void)::munmap(raw, lead);
+            if (tail > 0) (void)::munmap(reinterpret_cast<void*>(aligned_addr + aligned_bytes), tail);
+            p = reinterpret_cast<void*>(aligned_addr);
+            mapped_bytes = aligned_bytes;
+            mapped = true;
+#ifdef MADV_HUGEPAGE
+            (void)::madvise(p, aligned_bytes, MADV_HUGEPAGE);
+#endif
+        } else {
+            p = ::operator new(need_bytes, std::align_val_t{kMinAlign}, std::nothrow);
+        }
+#else
+        p = ::operator new(need_bytes, std::align_val_t{kMinAlign}, std::nothrow);
+#endif
+        if (!p) return false;
+        ptr_ = static_cast<char*>(p);
+        cap_ = need_bytes;
+        mmap_bytes_ = mapped_bytes;
+        is_mmap_ = mapped;
+        return true;
+    }
+
+private:
+    char* ptr_ = nullptr;
+    size_t cap_ = 0;
+    size_t mmap_bytes_ = 0;
+    bool is_mmap_ = false;
+};
+
+} // namespace detail
 
 // ---------------------------------------------------------------------------
 // IEEE 754 binary16 (FP16) storage & conversion helpers
@@ -576,6 +714,7 @@ inline void read_grm_binary(const std::string& prefix,
     try {
         gcta_io::AsyncSeqReader reader(fd, resolved.data_path, std::move(io_chunks),
                                        /*max_slot_bytes=*/0, /*take_ownership=*/true);
+        const int unpack_nt = std::max(1, omp_get_max_threads() - 1);
         const char* raw_ptr = nullptr;
         size_t raw_len = 0;
         size_t plan_idx = 0;
@@ -584,11 +723,13 @@ inline void read_grm_binary(const std::string& prefix,
             const int row_cursor = plan.row_lo;
             const int row_end    = plan.row_hi;
             const size_t row_base_cursor = static_cast<size_t>(row_cursor) * (row_cursor + 1) / 2;
+            const int rows_in_chunk = row_end - row_cursor;
+            const int dyn_chunk = std::clamp(rows_in_chunk / std::max(1, unpack_nt * 4), 1, 16);
 
             if (is_f16) {
                 const auto* chunk_f16 = reinterpret_cast<const GrmFp16*>(raw_ptr);
                 if (accum_traces) {
-                    #pragma omp parallel for reduction(+:tr_K, tr_K2) schedule(dynamic, 64)
+                    #pragma omp parallel for num_threads(unpack_nt) reduction(+:tr_K, tr_K2) schedule(dynamic, dyn_chunk)
                     for (int i = row_cursor; i < row_end; ++i) {
                         const size_t local_off = static_cast<size_t>(i) * (i + 1) / 2 - row_base_cursor;
                         const GrmFp16* __restrict__ src_row = chunk_f16 + local_off;
@@ -608,7 +749,7 @@ inline void read_grm_binary(const std::string& prefix,
                         tr_K2 += diag_d * diag_d + 2.0 * row_off_sq;
                     }
                 } else {
-                    #pragma omp parallel for schedule(dynamic, 64)
+                    #pragma omp parallel for num_threads(unpack_nt) schedule(dynamic, dyn_chunk)
                     for (int i = row_cursor; i < row_end; ++i) {
                         const size_t local_off = static_cast<size_t>(i) * (i + 1) / 2 - row_base_cursor;
                         const GrmFp16* __restrict__ src_row = chunk_f16 + local_off;
@@ -623,7 +764,7 @@ inline void read_grm_binary(const std::string& prefix,
             } else {
                 const auto* chunk_f32 = reinterpret_cast<const float*>(raw_ptr);
                 if (accum_traces) {
-                    #pragma omp parallel for reduction(+:tr_K, tr_K2) schedule(dynamic, 64)
+                    #pragma omp parallel for num_threads(unpack_nt) reduction(+:tr_K, tr_K2) schedule(dynamic, dyn_chunk)
                     for (int i = row_cursor; i < row_end; ++i) {
                         const size_t local_off = static_cast<size_t>(i) * (i + 1) / 2 - row_base_cursor;
                         const float* __restrict__ src_row = chunk_f32 + local_off;
@@ -643,7 +784,7 @@ inline void read_grm_binary(const std::string& prefix,
                         tr_K2 += diag_d * diag_d + 2.0 * row_off_sq;
                     }
                 } else {
-                    #pragma omp parallel for schedule(dynamic, 64)
+                    #pragma omp parallel for num_threads(unpack_nt) schedule(dynamic, dyn_chunk)
                     for (int i = row_cursor; i < row_end; ++i) {
                         const size_t local_off = static_cast<size_t>(i) * (i + 1) / 2 - row_base_cursor;
                         if constexpr (std::is_same_v<Scalar, float>) {
@@ -691,13 +832,51 @@ inline void read_grm_binary(const std::string& prefix,
 inline std::vector<int> match_ids_to_grm(const std::vector<std::string>& ref_ids,
                                           const std::vector<std::string>& grm_ids)
 {
+    const size_t n_ref = ref_ids.size();
+    const size_t n_grm = grm_ids.size();
+    std::vector<int> kp(n_ref, -1);
+    if (n_ref == 0 || n_grm == 0) return kp;
+
+    // Fast path 1: exact identity (same count & identical order).
+    if (n_ref == n_grm) {
+        bool all_equal = true;
+        for (size_t i = 0; i < n_ref; ++i) {
+            if (ref_ids[i] != grm_ids[i]) {
+                all_equal = false;
+                break;
+            }
+        }
+        if (all_equal) {
+            for (size_t i = 0; i < n_ref; ++i) kp[i] = static_cast<int>(i);
+            return kp;
+        }
+    }
+
+    // Fast path 2: strictly increasing ordered subsequence (--keep / --remove).
+    if (n_ref <= n_grm) {
+        size_t g = 0;
+        bool matched_in_order = true;
+        for (size_t i = 0; i < n_ref; ++i) {
+            while (g < n_grm && grm_ids[g] != ref_ids[i]) {
+                ++g;
+            }
+            if (g >= n_grm) {
+                matched_in_order = false;
+                break;
+            }
+            kp[i] = static_cast<int>(g);
+            ++g;
+        }
+        if (matched_in_order) return kp;
+        std::fill(kp.begin(), kp.end(), -1);
+    }
+
     std::unordered_map<std::string, int> grm_map;
-    grm_map.reserve(grm_ids.size() * 2);
-    for (int i = 0; i < static_cast<int>(grm_ids.size()); ++i)
+    grm_map.reserve(n_grm * 2);
+    for (int i = 0; i < static_cast<int>(n_grm); ++i)
         grm_map.emplace(grm_ids[i], i);
 
-    std::vector<int> kp(ref_ids.size(), -1);
-    for (int i = 0; i < static_cast<int>(ref_ids.size()); ++i) {
+    for (int i = 0; i < static_cast<int>(n_ref); ++i) {
         if (const auto it = grm_map.find(ref_ids[i]); it != grm_map.end())
             kp[i] = it->second;
     }
@@ -713,10 +892,23 @@ class ChunkedGrmReader {
 public:
     ChunkedGrmReader(const std::string& path, std::vector<int> kp, int n_grm,
                      size_t band_byte_budget = (1ull << 30) /* 1GiB */,
-                     const std::vector<std::string>* grm_ids_for_hash = nullptr)
-        : kp_(std::move(kp)), path_(path), n_grm_(n_grm), band_byte_budget_(band_byte_budget)
+                     const std::vector<std::string>* grm_ids_for_hash = nullptr,
+                     ChunkedGrmReadConfig read_cfg = {})
+        : kp_(std::move(kp)),
+          path_(path),
+          n_grm_(n_grm),
+          band_byte_budget_(band_byte_budget),
+          read_cfg_(read_cfg)
     {
+        [[maybe_unused]] const bool explicit_multi_read = (read_cfg_.read_threads > 1);
+        read_cfg_.read_threads = resolve_chunked_read_threads(read_cfg_.read_threads, omp_get_max_threads());
         fd_ = open_readonly_checked(path_);
+        {
+            struct stat st{};
+            if (::fstat(fd_, &st) == 0 && st.st_size >= 0) {
+                file_size_ = static_cast<uint64_t>(st.st_size);
+            }
+        }
 
         is_fp16_ = (path_.size() >= 8 && path_.compare(path_.size() - 8, 8, ".grm.f16") == 0);
         if (is_fp16_) {
@@ -797,9 +989,35 @@ public:
                 kp_runs_ = std::move(runs);
             }
         }
+
+#if defined(__linux__) && defined(O_DIRECT)
+        const char* const dio_env = std::getenv("GCTA_IO_DIRECT");
+        const bool allow_auto_direct = (dio_env == nullptr || std::strcmp(dio_env, "0") != 0);
+        const bool want_direct =
+            (read_cfg_.read_mode == ChunkedReadMode::Direct) ||
+            (read_cfg_.read_mode == ChunkedReadMode::Auto && allow_auto_direct &&
+             (explicit_multi_read || byte_len_ >= (64ULL << 20)));
+        if (want_direct && byte_len_ > 0) {
+            int dflags = O_RDONLY | O_DIRECT;
+#ifdef O_CLOEXEC
+            dflags |= O_CLOEXEC;
+#endif
+            const int dfd = ::open(path_.c_str(), dflags);
+            if (dfd >= 0) {
+                direct_fd_ = dfd;
+            } else if (errno != EINVAL && errno != EOPNOTSUPP && errno != EPERM) {
+                ::close(fd_);
+                fd_ = -1;
+                LOGGER.e(0, "ChunkedGrmReader: open(O_DIRECT) failed on [" + path_ + "]: " + std::string(std::strerror(errno)));
+            }
+        }
+#endif
     }
 
     ~ChunkedGrmReader() {
+        if (direct_fd_ != -1) {
+            ::close(direct_fd_);
+        }
         if (fd_ != -1) {
             ::close(fd_);
         }
@@ -810,11 +1028,32 @@ public:
     bool is_fp16() const noexcept { return is_fp16_; }
     bool kp_is_identity() const noexcept { return kp_is_identity_; }
     const GrmFp16Header& f16_header() const noexcept { return f16_hdr_; }
+    void set_fused_j_block(int jb) const noexcept { if (jb > 0) fused_j_block_ = jb; }
+
+    inline void symm_f32_fused_stream(
+        const Eigen::Ref<const Eigen::MatrixXf>& X,
+        Eigen::MatrixXf& Y,
+        double* trace_K_out,
+        double* trace_K2_out) const;
+
+    inline void symm_large_k_stream(
+        const float* X_ptr, gcta_blas_int ldX,
+        const uint16_t* X_bf16_pre,
+        int cols,
+        float* Y_ptr, gcta_blas_int ldY,
+        bool use_bf16,
+        int band_rows,
+        int col_chunk,
+        double* trace_K_out,
+        double* trace_K2_out,
+        gcta_chunked::MatvecStats* stats,
+        bool x_16_is_fp16 = false) const;
 
     // Release cached row-band and tile-scratch buffers immediately (safe to reuse later).
     void release_buffers() const noexcept {
         band_buf_[0].reset();
         band_buf_[1].reset();
+        band_data_off_ = {0, 0};
         band_lo_ = {0, 0};
         band_hi_ = {0, 0};
         active_buf_ = 0;
@@ -822,6 +1061,8 @@ public:
         tile_scratch_f32_.resize(0, 0);
         tile_scratch_T_.resize(0, 0);
         tile_scratch_f32_T_.resize(0, 0);
+        strip_scratch_bf16_.reset();
+        strip_scratch_f32_.reset();
     }
 
     // Partition analysis rows [0, n) into variable-height row bands [rs, re) so
@@ -1010,7 +1251,7 @@ public:
                                     (band_lo_[static_cast<size_t>(slot)] + 1) / 2;
 
         if (is_fp16_) {
-            const auto* buf = reinterpret_cast<const GrmFp16*>(band_buf_[static_cast<size_t>(slot)].data());
+            const auto* buf = reinterpret_cast<const GrmFp16*>(band_data(slot));
             if (kp_is_identity_) {
                 #pragma omp parallel for schedule(guided)
                 for (int lp = 0; lp < tile_rows; ++lp) {
@@ -1080,7 +1321,7 @@ public:
             return tile_T;
         }
 
-        const auto* buf = reinterpret_cast<const float*>(band_buf_[static_cast<size_t>(slot)].data());
+        const auto* buf = reinterpret_cast<const float*>(band_data(slot));
         if (kp_is_identity_) {
             #pragma omp parallel for schedule(guided)
             for (int lp = 0; lp < tile_rows; ++lp) {
@@ -1153,7 +1394,7 @@ public:
                                     (band_lo_[static_cast<size_t>(slot)] + 1) / 2;
 
         if (is_fp16_) {
-            const auto* buf = reinterpret_cast<const GrmFp16*>(band_buf_[static_cast<size_t>(slot)].data());
+            const auto* buf = reinterpret_cast<const GrmFp16*>(band_data(slot));
             if (kp_is_identity_) {
                 #pragma omp parallel for schedule(guided)
                 for (int lp = 0; lp < tile_rows; ++lp) {
@@ -1223,7 +1464,7 @@ public:
             return tile_T;
         }
 
-        const auto* buf = reinterpret_cast<const float*>(band_buf_[static_cast<size_t>(slot)].data());
+        const auto* buf = reinterpret_cast<const float*>(band_data(slot));
         if (kp_is_identity_) {
             #pragma omp parallel for schedule(guided)
             for (int lp = 0; lp < tile_rows; ++lp) {
@@ -1350,10 +1591,179 @@ private:
     mutable Eigen::MatrixXd tile_scratch_T_;
     mutable Eigen::MatrixXf tile_scratch_f32_T_;
 
-    mutable std::array<AlignedRawBuffer<char, 64>, 2> band_buf_;
+    mutable std::array<detail::BandSlab, 2> band_buf_;
+    mutable std::array<size_t, 2> band_data_off_{0, 0};
     mutable std::array<int, 2> band_lo_{0, 0};
     mutable std::array<int, 2> band_hi_{0, 0};
     mutable int active_buf_ = 0;
+    mutable int fused_j_block_ = 1024;
+    mutable AlignedRawBuffer<uint16_t, 64> strip_scratch_bf16_;
+    mutable AlignedRawBuffer<float, 64> strip_scratch_f32_;
+
+    const char* band_data(int slot) const noexcept {
+        const size_t sl = static_cast<size_t>(slot);
+        return band_buf_[sl].data() + band_data_off_[sl];
+    }
+
+    void read_band_into_slot_impl(int slot, uint64_t file_off, size_t byte_cnt) const {
+        const size_t sl = static_cast<size_t>(slot);
+        if (byte_cnt == 0) {
+            band_data_off_[sl] = 0;
+            return;
+        }
+        const size_t hint_cap = std::min<size_t>(
+            band_byte_budget_ / 2ULL + 8192ULL,
+            byte_len_ + 8192ULL);
+
+#if defined(__linux__) && defined(O_DIRECT)
+        if (direct_fd_ >= 0) {
+            constexpr size_t kDioAlign       = 4096ULL;
+            constexpr size_t kMinDirectBytes = 64ULL << 20;
+            constexpr size_t kStripeBytes    = 4ULL << 20;
+            constexpr size_t kMaxDirectChunk = 64ULL << 20;
+
+            const uint64_t R_beg = file_off & ~static_cast<uint64_t>(kDioAlign - 1ULL);
+            const size_t lead_skip = static_cast<size_t>(file_off - R_beg);
+            const uint64_t F_end = file_off + static_cast<uint64_t>(byte_cnt);
+            const uint64_t R_end_aligned =
+                (F_end + static_cast<uint64_t>(kDioAlign - 1ULL)) & ~static_cast<uint64_t>(kDioAlign - 1ULL);
+            const size_t read_len = static_cast<size_t>(R_end_aligned - R_beg);
+
+            const size_t want_cap = std::max(read_len, hint_cap);
+            if (!band_buf_[sl].ensure(want_cap)) {
+                throw std::bad_alloc();
+            }
+            char* const buf = band_buf_[sl].data();
+
+            uint64_t mid_beg = R_beg;
+            bool ok_direct = true;
+            if (!direct_probed_) {
+                ssize_t probe_r = -1;
+                do {
+                    probe_r = ::pread(direct_fd_, buf, kDioAlign, static_cast<off_t>(R_beg));
+                } while (probe_r < 0 && errno == EINTR);
+                if (probe_r < 0) {
+                    if (errno == EINVAL || errno == EOPNOTSUPP) {
+                        ::close(direct_fd_);
+                        direct_fd_ = -1;
+                        ok_direct = false;
+                    } else {
+                        throw std::runtime_error("pread(O_DIRECT) probe failed on [" + path_ + "]: " + std::string(std::strerror(errno)));
+                    }
+                } else if (probe_r == 0) {
+                    throw std::runtime_error("unexpected EOF reading [" + path_ + "].");
+                } else {
+                    direct_probed_ = true;
+                    mid_beg = R_beg + static_cast<uint64_t>(probe_r);
+                    if (mid_beg >= F_end) {
+                        band_data_off_[sl] = lead_skip;
+                        return;
+                    }
+                    if (static_cast<size_t>(probe_r) != kDioAlign) {
+                        ::close(direct_fd_);
+                        direct_fd_ = -1;
+                        direct_probed_ = false;
+                        ok_direct = false;
+                    }
+                }
+            }
+
+            if (ok_direct) {
+                const uint64_t mid_bytes = (R_end_aligned > mid_beg) ? (R_end_aligned - mid_beg) : 0ULL;
+                if (mid_bytes > 0 && mid_beg < F_end) {
+                    int W = std::clamp(read_cfg_.read_threads, 1, 16);
+                    if (mid_bytes < kMinDirectBytes) W = 1;
+                    const uint64_t step = (mid_bytes >= static_cast<uint64_t>(W) * kStripeBytes)
+                        ? static_cast<uint64_t>(kStripeBytes)
+                        : static_cast<uint64_t>(kDioAlign);
+
+                    auto split_off = [&](int k) -> uint64_t {
+                        if (k <= 0) return mid_beg;
+                        if (k >= W) return R_end_aligned;
+                        const uint64_t raw = mid_beg + (mid_bytes * static_cast<uint64_t>(k)) / static_cast<uint64_t>(W);
+                        const uint64_t aligned = (raw / step) * step;
+                        return std::clamp(aligned, mid_beg, R_end_aligned);
+                    };
+
+                    auto read_slice = [&](uint64_t s_beg, uint64_t s_end) {
+                        const uint64_t need_end = std::min(s_end, F_end);
+                        uint64_t off = s_beg;
+                        while (off < need_end) {
+                            const size_t chunk = static_cast<size_t>(std::min<uint64_t>(kMaxDirectChunk, s_end - off));
+                            char* const dst = buf + static_cast<size_t>(off - R_beg);
+                            const ssize_t r = ::pread(direct_fd_, dst, chunk, static_cast<off_t>(off));
+                            if (r < 0) {
+                                if (errno == EINTR) continue;
+                                throw std::runtime_error("pread(O_DIRECT) failed on [" + path_ + "]: " + std::string(std::strerror(errno)));
+                            }
+                            if (r == 0) {
+                                throw std::runtime_error("unexpected EOF in pread(O_DIRECT) on [" + path_ + "].");
+                            }
+                            if ((static_cast<uint64_t>(r) & static_cast<uint64_t>(kDioAlign - 1ULL)) != 0 &&
+                                off + static_cast<uint64_t>(r) < need_end) {
+                                throw std::runtime_error("unaligned short pread(O_DIRECT) on [" + path_ + "].");
+                            }
+                            off += static_cast<uint64_t>(r);
+                        }
+                    };
+
+                    if (W == 1) {
+                        read_slice(mid_beg, R_end_aligned);
+                    } else {
+                        std::vector<std::exception_ptr> errs(static_cast<size_t>(W));
+                        {
+                            std::vector<std::jthread> workers;
+                            workers.reserve(static_cast<size_t>(W - 1));
+                            for (int k = 1; k < W; ++k) {
+                                const uint64_t sb = split_off(k);
+                                const uint64_t se = split_off(k + 1);
+                                workers.emplace_back([&, k, sb, se]() {
+                                    try {
+                                        if (sb < se) read_slice(sb, se);
+                                    } catch (...) {
+                                        errs[static_cast<size_t>(k)] = std::current_exception();
+                                    }
+                                });
+                            }
+                            try {
+                                const uint64_t sb0 = split_off(0);
+                                const uint64_t se0 = split_off(1);
+                                if (sb0 < se0) read_slice(sb0, se0);
+                            } catch (...) {
+                                errs[0] = std::current_exception();
+                            }
+                        }
+                        for (const std::exception_ptr& e : errs) {
+                            if (e) std::rethrow_exception(e);
+                        }
+                    }
+                }
+                band_data_off_[sl] = lead_skip;
+                return;
+            }
+        }
+#endif
+
+        const size_t want_cap = std::max(byte_cnt, hint_cap);
+        if (!band_buf_[sl].ensure(want_cap)) {
+            throw std::bad_alloc();
+        }
+        band_data_off_[sl] = 0;
+        gcta_io::read_exact_at_throwing(fd_, band_buf_[sl].data(), byte_cnt, static_cast<off_t>(file_off), path_);
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+        if (byte_len_ >= (32ULL << 30) && byte_cnt >= 8192ULL) {
+            const uint64_t drop_beg = (file_off + 4095ULL) & ~4095ULL;
+            const uint64_t drop_end = (file_off + static_cast<uint64_t>(byte_cnt)) & ~4095ULL;
+            if (drop_end > drop_beg) {
+                (void)::posix_fadvise(
+                    fd_,
+                    static_cast<off_t>(drop_beg),
+                    static_cast<off_t>(drop_end - drop_beg),
+                    POSIX_FADV_DONTNEED);
+            }
+        }
+#endif
+    }
 
     void load_band_exact_into_slot(int slot, int file_lo, int file_hi) const {
         const size_t sl = static_cast<size_t>(slot);
@@ -1363,10 +1773,8 @@ private:
         const size_t elem_lo = static_cast<size_t>(file_lo) * (file_lo + 1) / 2;
         const size_t elem_hi = static_cast<size_t>(file_hi) * (file_hi + 1) / 2;
         const size_t byte_cnt = (elem_hi - elem_lo) * elem_bytes_;
-        band_buf_[sl].resize(byte_cnt);
-        gcta_io::read_exact_at_throwing(
-            fd_, band_buf_[sl].data(), byte_cnt,
-            body_offset_ + static_cast<off_t>(elem_lo * elem_bytes_), path_);
+        const uint64_t file_off = static_cast<uint64_t>(body_offset_) + static_cast<uint64_t>(elem_lo) * elem_bytes_;
+        read_band_into_slot_impl(slot, file_off, byte_cnt);
         band_lo_[sl] = file_lo;
         band_hi_[sl] = file_hi;
     }
@@ -1385,9 +1793,12 @@ private:
 
         const size_t elem_hi = static_cast<size_t>(actual_hi) * (actual_hi + 1) / 2;
         const size_t byte_cnt = (elem_hi - elem_lo) * elem_bytes_;
-        band_buf_[sl].resize(byte_cnt);
-        read_exact_at(fd_, band_buf_[sl].data(), byte_cnt,
-                      body_offset_ + static_cast<off_t>(elem_lo * elem_bytes_), path_);
+        const uint64_t file_off = static_cast<uint64_t>(body_offset_) + static_cast<uint64_t>(elem_lo) * elem_bytes_;
+        try {
+            read_band_into_slot_impl(slot, file_off, byte_cnt);
+        } catch (const std::exception& e) {
+            LOGGER.e(0, std::string("ChunkedGrmReader band read failed on [") + path_ + "]: " + e.what());
+        }
         band_lo_[sl] = file_lo;
         band_hi_[sl] = actual_hi;
     }
@@ -1396,9 +1807,13 @@ private:
     std::vector<KpRun> kp_runs_;
     std::string path_;
     int fd_ = -1;
+    mutable int direct_fd_ = -1;
+    mutable bool direct_probed_ = false;
+    uint64_t file_size_ = 0;
     size_t byte_len_ = 0;
     int n_grm_ = 0;
     size_t band_byte_budget_ = 0;
+    ChunkedGrmReadConfig read_cfg_{};
     bool kp_is_identity_ = false;
     bool is_fp16_ = false;
     size_t elem_bytes_ = sizeof(float);
@@ -1510,11 +1925,11 @@ inline double read_grm_N_mean(const std::string& prefix, int n_grm, bool prefer_
 }
 
 // Splits a --grm-chunked-budget total (GB) into the slice reserved for
-// ChunkedGrmReader's double-buffered row-band cache. Because column tiles are
-// capped at 4096 (<= 64-128 MB tile scratch), up to 2.0 GB (1.0 GB per buffer)
-// can go to row bands while keeping total memory strictly <= total_budget_gb.
+// ChunkedGrmReader's double-buffered row-band cache. Allowing up to 32.0 GB
+// (16.0 GB per buffer) keeps bands 4,500-9,000+ rows tall even at the bottom
+// of an N=885k+ GRM while respecting small budgets via min(32.0, budget * 0.5).
 inline double chunked_reader_reserved_gb(double total_budget_gb) {
-    return std::min(2.0, total_budget_gb * 0.50);
+    return std::min(32.0, total_budget_gb * 0.50);
 }
 
 struct ChunkedGrmHandle {
@@ -1537,7 +1952,8 @@ inline ChunkedGrmHandle make_chunked_grm_reader(
     const std::string& feature_flag = "--grm-chunked-budget",
     bool need_m_snps = true,
     const std::vector<std::string>* preloaded_grm_ids = nullptr,
-    bool prefer_fp16 = false)
+    bool prefer_fp16 = false,
+    ChunkedGrmReadConfig read_cfg = {})
 {
     const ResolvedGrmInput resolved = resolve_grm_input(prefix, prefer_fp16);
     std::vector<std::string> grm_ids_storage;
@@ -1577,7 +1993,7 @@ inline ChunkedGrmHandle make_chunked_grm_reader(
     auto file = std::make_shared<ChunkedGrmReader>(
         resolved.data_path, std::move(kp), n_grm,
         static_cast<size_t>(reader_reserved_gb * 1e9),
-        &grm_ids);
+        &grm_ids, read_cfg);
     handle.file = file;
 
     if (file->is_fp16()) {
@@ -1636,6 +2052,28 @@ inline ChunkedGrmHandle make_chunked_grm_reader(
     handle.reader_f32.release_fn = [file]() {
         file->release_buffers();
     };
+    if (file->is_fp16() && file->kp_is_identity() &&
+        (file->f16_header().flags & kGrmF16FlagHasTraces) != 0) {
+        handle.reader_f32.fused_symm_fn = [file](const Eigen::Ref<const Eigen::MatrixXf>& X,
+                                                 Eigen::MatrixXf& Y,
+                                                 double* tr_K,
+                                                 double* tr_K2) {
+            file->symm_f32_fused_stream(X, Y, tr_K, tr_K2);
+        };
+        handle.reader_f32.fused_max_k = 128;
+        handle.reader_f32.large_k_symm_fn = [file](const float* X_ptr, gcta_blas_int ldX,
+                                                   const uint16_t* X_bf16_pre,
+                                                   int cols,
+                                                   float* Y_ptr, gcta_blas_int ldY,
+                                                   bool use_bf16,
+                                                   int band_rows, int col_chunk,
+                                                   double* tr_K, double* tr_K2,
+                                                   gcta_chunked::MatvecStats* stats) {
+            file->symm_large_k_stream(X_ptr, ldX, X_bf16_pre, cols, Y_ptr, ldY,
+                                      use_bf16, band_rows, col_chunk, tr_K, tr_K2, stats,
+                                      gcta_cpu_detail::prepacked_16_is_fp16_tls());
+        };
+    }
 
     return handle;
 }
@@ -1668,6 +2106,8 @@ public:
         tile_scratch_f64_.resize(0, 0);
         tile_scratch_f32_T_.resize(0, 0);
         tile_scratch_f64_T_.resize(0, 0);
+        strip_scratch_bf16_.reset();
+        strip_scratch_f32_.reset();
     }
 
     // Fast-path transposed float32 tile: shape (ce-cs) x (re-rs) ColMajor so
@@ -1677,27 +2117,44 @@ public:
     Eigen::Ref<const Eigen::MatrixXf> read_tile_f32_T(int rs, int re, int cs, int ce) const {
         const int tile_rows = re - rs, tile_cols = ce - cs;
         if (tile_scratch_f32_T_.rows() < tile_cols || tile_scratch_f32_T_.cols() < tile_rows) {
+            const Eigen::Index want_rows = std::max<Eigen::Index>(tile_scratch_f32_T_.rows(), static_cast<Eigen::Index>(tile_cols));
+            const Eigen::Index padded_rows = ((want_rows & 1023) == 0) ? (want_rows + 16) : want_rows;
             tile_scratch_f32_T_.resize(
-                std::max<Eigen::Index>(tile_scratch_f32_T_.rows(), tile_cols),
-                std::max<Eigen::Index>(tile_scratch_f32_T_.cols(), tile_rows));
+                padded_rows,
+                std::max<Eigen::Index>(tile_scratch_f32_T_.cols(), static_cast<Eigen::Index>(tile_rows)));
         }
         auto tile_T = tile_scratch_f32_T_.topLeftCorner(tile_cols, tile_rows);
         const bool diagonal_tile = (rs == cs);
         const GrmFp16* base = packed_.get();
 
-        #pragma omp parallel for schedule(guided)
-        for (int lp = 0; lp < tile_rows; ++lp) {
-            const int gi = rs + lp;
-            const int lq_end = diagonal_tile ? (lp + 1) : tile_cols;
-            if (lq_end == 0) continue;
-            const GrmFp16* __restrict__ src = base + static_cast<size_t>(gi) * (gi + 1) / 2 + cs;
-            float* __restrict__ dst = tile_T.col(lp).data();
-            #pragma omp simd
-            for (int lq = 0; lq < lq_end; ++lq) {
-                dst[lq] = fp16_to_f32(src[lq]);
+        if (diagonal_tile) {
+            const int half_pairs = (tile_rows + 1) / 2;
+            #pragma omp parallel for schedule(static) if (static_cast<size_t>(tile_rows) * static_cast<size_t>(tile_rows) >= 32768)
+            for (int p = 0; p < half_pairs; ++p) {
+                const int lps[2] = { p, tile_rows - 1 - p };
+                const int cnt = (lps[0] == lps[1]) ? 1 : 2;
+                for (int k = 0; k < cnt; ++k) {
+                    const int lp = lps[k];
+                    const int gi = rs + lp;
+                    const GrmFp16* __restrict__ src = base + static_cast<size_t>(gi) * (gi + 1) / 2 + cs;
+                    float* __restrict__ dst = tile_T.col(lp).data();
+                    #pragma omp simd
+                    for (int lq = 0; lq < lp; ++lq) {
+                        dst[lq] = fp16_to_f32(src[lq]);
+                    }
+                    dst[lp] = diag_f32_[gi];
+                }
             }
-            if (diagonal_tile) {
-                dst[lp] = diag_f32_[gi];
+        } else {
+            #pragma omp parallel for schedule(static) if (static_cast<size_t>(tile_rows) * static_cast<size_t>(tile_cols) >= 16384)
+            for (int lp = 0; lp < tile_rows; ++lp) {
+                const int gi = rs + lp;
+                const GrmFp16* __restrict__ src = base + static_cast<size_t>(gi) * (gi + 1) / 2 + cs;
+                float* __restrict__ dst = tile_T.col(lp).data();
+                #pragma omp simd
+                for (int lq = 0; lq < tile_cols; ++lq) {
+                    dst[lq] = fp16_to_f32(src[lq]);
+                }
             }
         }
         return tile_T;
@@ -1707,31 +2164,78 @@ public:
     Eigen::Ref<const Eigen::MatrixXd> read_tile_T(int rs, int re, int cs, int ce) const {
         const int tile_rows = re - rs, tile_cols = ce - cs;
         if (tile_scratch_f64_T_.rows() < tile_cols || tile_scratch_f64_T_.cols() < tile_rows) {
+            const Eigen::Index want_rows = std::max<Eigen::Index>(tile_scratch_f64_T_.rows(), static_cast<Eigen::Index>(tile_cols));
+            const Eigen::Index padded_rows = ((want_rows & 511) == 0) ? (want_rows + 8) : want_rows;
             tile_scratch_f64_T_.resize(
-                std::max<Eigen::Index>(tile_scratch_f64_T_.rows(), tile_cols),
-                std::max<Eigen::Index>(tile_scratch_f64_T_.cols(), tile_rows));
+                padded_rows,
+                std::max<Eigen::Index>(tile_scratch_f64_T_.cols(), static_cast<Eigen::Index>(tile_rows)));
         }
         auto tile_T = tile_scratch_f64_T_.topLeftCorner(tile_cols, tile_rows);
         const bool diagonal_tile = (rs == cs);
         const GrmFp16* base = packed_.get();
 
-        #pragma omp parallel for schedule(guided)
-        for (int lp = 0; lp < tile_rows; ++lp) {
-            const int gi = rs + lp;
-            const int lq_end = diagonal_tile ? (lp + 1) : tile_cols;
-            if (lq_end == 0) continue;
-            const GrmFp16* __restrict__ src = base + static_cast<size_t>(gi) * (gi + 1) / 2 + cs;
-            double* __restrict__ dst = tile_T.col(lp).data();
-            #pragma omp simd
-            for (int lq = 0; lq < lq_end; ++lq) {
-                dst[lq] = static_cast<double>(fp16_to_f32(src[lq]));
+        if (diagonal_tile) {
+            const int half_pairs = (tile_rows + 1) / 2;
+            #pragma omp parallel for schedule(static) if (static_cast<size_t>(tile_rows) * static_cast<size_t>(tile_rows) >= 32768)
+            for (int p = 0; p < half_pairs; ++p) {
+                const int lps[2] = { p, tile_rows - 1 - p };
+                const int cnt = (lps[0] == lps[1]) ? 1 : 2;
+                for (int k = 0; k < cnt; ++k) {
+                    const int lp = lps[k];
+                    const int gi = rs + lp;
+                    const GrmFp16* __restrict__ src = base + static_cast<size_t>(gi) * (gi + 1) / 2 + cs;
+                    double* __restrict__ dst = tile_T.col(lp).data();
+                    #pragma omp simd
+                    for (int lq = 0; lq < lp; ++lq) {
+                        dst[lq] = static_cast<double>(fp16_to_f32(src[lq]));
+                    }
+                    dst[lp] = static_cast<double>(diag_f32_[gi]);
+                }
             }
-            if (diagonal_tile) {
-                dst[lp] = static_cast<double>(diag_f32_[gi]);
+        } else {
+            #pragma omp parallel for schedule(static) if (static_cast<size_t>(tile_rows) * static_cast<size_t>(tile_cols) >= 16384)
+            for (int lp = 0; lp < tile_rows; ++lp) {
+                const int gi = rs + lp;
+                const GrmFp16* __restrict__ src = base + static_cast<size_t>(gi) * (gi + 1) / 2 + cs;
+                double* __restrict__ dst = tile_T.col(lp).data();
+                #pragma omp simd
+                for (int lq = 0; lq < tile_cols; ++lq) {
+                    dst[lq] = static_cast<double>(fp16_to_f32(src[lq]));
+                }
             }
         }
         return tile_T;
     }
+
+    // Fast-path: direct fused symmetric matvec on packed FP16 storage for narrow X.
+    // Avoids all intermediate FP32/BF16 tiles and GEMM packing barriers by streaming
+    // strictly-lower FP16 rows once per panel in L2-blocked j-slabs.
+    void symm_f32_fused(const Eigen::Ref<const Eigen::MatrixXf>& X,
+                        Eigen::MatrixXf& Y,
+                        double* trace_K_out = nullptr,
+                        double* trace_K2_out = nullptr) const;
+
+    void set_fused_j_block(int jb) noexcept {
+        fused_j_block_ = std::max(64, (jb + 15) & ~15);
+    }
+    int fused_j_block() const noexcept { return fused_j_block_; }
+
+    // Strip-coalesced large-k symmetric matvec: Y = K * X.
+    // Unpacks horizontal row bands [rs, re) across wide column chunks [cs, ce) directly
+    // into L3/RAM strip scratch (with fused FP16 -> BF16 RNE conversion when use_bf16=true),
+    // eliminating double-hop FP16->FP32->BF16 traffic and 15x-37x GEMM/OMP barriers,
+    // plus balanced 64x64 diagonal unpack+mirror into cblas_sgemm / BF16 GEMM.
+    void symm_large_k(const float* X_ptr, gcta_blas_int ldX,
+                      const uint16_t* X_bf16_pre,
+                      int cols,
+                      float* Y_ptr, gcta_blas_int ldY,
+                      bool use_bf16,
+                      int band_rows = 0,
+                      int col_chunk = 0,
+                      double* trace_K_out = nullptr,
+                      double* trace_K2_out = nullptr,
+                      gcta_chunked::MatvecStats* stats = nullptr,
+                      bool x_16_is_fp16 = false) const;
 
     // Legacy non-transposed float32 tile (shape (re-rs) x (ce-cs)).
     Eigen::Ref<const Eigen::MatrixXf> read_tile_f32(int rs, int re, int cs, int ce) const {
@@ -1797,11 +2301,976 @@ private:
     Eigen::VectorXf diag_f32_;
     double trace_K_ = 0.0;
     double trace_K2_ = 0.0;
+    mutable int fused_j_block_ = 1024;
     mutable Eigen::MatrixXf tile_scratch_f32_;
     mutable Eigen::MatrixXd tile_scratch_f64_;
     mutable Eigen::MatrixXf tile_scratch_f32_T_;
     mutable Eigen::MatrixXd tile_scratch_f64_T_;
+    mutable AlignedRawBuffer<uint16_t, 64> strip_scratch_bf16_;
+    mutable AlignedRawBuffer<float, 64> strip_scratch_f32_;
 };
+
+namespace detail {
+
+inline bool packed_f16_has_avx512() noexcept {
+#if GCTA_CPU_x86 && (defined(__GNUC__) || defined(__clang__))
+  #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__F16C__) && defined(__FMA__)
+    return true;
+  #else
+    static const bool has =
+        __builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("avx512bw") &&
+        __builtin_cpu_supports("avx512vl") &&
+        __builtin_cpu_supports("f16c") &&
+        __builtin_cpu_supports("fma");
+    return has;
+  #endif
+#else
+    return false;
+#endif
+}
+
+inline bool packed_f16_has_avx512bf16() noexcept {
+#if GCTA_CPU_x86 && (defined(__GNUC__) || defined(__clang__))
+  #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__F16C__) && defined(__AVX512BF16__)
+    return true;
+  #else
+    static const bool has =
+        __builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("avx512bw") &&
+        __builtin_cpu_supports("avx512vl") &&
+        __builtin_cpu_supports("f16c") &&
+        __builtin_cpu_supports("avx512bf16");
+    return has;
+  #endif
+#else
+    return false;
+#endif
+}
+
+#if GCTA_CPU_x86 && (defined(__GNUC__) || defined(__clang__))
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__F16C__) && defined(__AVX512BF16__)
+inline void fp16_to_bf16_rne_avx512(const GrmFp16* src, uint16_t* dst, size_t n) noexcept {
+#else
+__attribute__((target("avx512f,avx512bw,avx512vl,f16c,avx512bf16"), noinline))
+inline void fp16_to_bf16_rne_avx512(const GrmFp16* src, uint16_t* dst, size_t n) noexcept {
+#endif
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m512 lo = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i)));
+        const __m512 hi = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 16)));
+        const __m512bh bh = _mm512_cvtne2ps_pbh(hi, lo);
+        std::memcpy(dst + i, &bh, 64);
+    }
+    if (i + 16 <= n) {
+        const __m512 v = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i)));
+        const __m256bh bh = _mm512_cvtneps_pbh(v);
+        std::memcpy(dst + i, &bh, 32);
+        i += 16;
+    }
+    for (; i < n; ++i) {
+        const float f = fp16_to_f32(src[i]);
+        gcta_f32_to_bf16_rne(&f, dst + i, 1);
+    }
+}
+#endif
+
+inline void fp16_to_bf16_rne_vec(const GrmFp16* src, uint16_t* dst, size_t n) noexcept {
+    if (n == 0) return;
+#if GCTA_CPU_x86 && (defined(__GNUC__) || defined(__clang__))
+    if (packed_f16_has_avx512bf16()) {
+        fp16_to_bf16_rne_avx512(src, dst, n);
+        return;
+    }
+#endif
+    constexpr size_t kBlk = 64;
+    float tmp[kBlk];
+    for (size_t i = 0; i < n; i += kBlk) {
+        const size_t cnt = std::min(kBlk, n - i);
+        for (size_t k = 0; k < cnt; ++k) {
+            tmp[k] = fp16_to_f32(src[i + k]);
+        }
+        gcta_f32_to_bf16_rne(tmp, dst + i, cnt);
+    }
+}
+
+template <int P>
+inline void packed_f16_kernel_1row_portable(
+    const GrmFp16* __restrict__ src,
+    int j_len,
+    const float* __restrict__ X_j,
+    const float* __restrict__ X_i,
+    float* __restrict__ y_row,
+    float* __restrict__ y_col) noexcept
+{
+    alignas(64) float yr[P];
+    alignas(64) float xi[P];
+    for (int d = 0; d < P; ++d) {
+        yr[d] = y_row[d];
+        xi[d] = X_i[d];
+    }
+    for (int jj = 0; jj < j_len; ++jj) {
+        const float kv = fp16_to_f32(src[jj]);
+        const float* __restrict__ xj = X_j + static_cast<size_t>(jj) * P;
+        float* __restrict__ yc = y_col + static_cast<size_t>(jj) * P;
+        #pragma omp simd
+        for (int d = 0; d < P; ++d) {
+            yr[d] += kv * xj[d];
+            yc[d] += kv * xi[d];
+        }
+    }
+    for (int d = 0; d < P; ++d) {
+        y_row[d] = yr[d];
+    }
+}
+
+template <int P>
+inline void packed_f16_kernel_4row_portable(
+    const GrmFp16* __restrict__ s0,
+    const GrmFp16* __restrict__ s1,
+    const GrmFp16* __restrict__ s2,
+    const GrmFp16* __restrict__ s3,
+    int j_len,
+    const float* __restrict__ X_j,
+    const float* __restrict__ X_i_base,
+    float* __restrict__ y_row_base,
+    float* __restrict__ y_col) noexcept
+{
+    alignas(64) float yr0[P], yr1[P], yr2[P], yr3[P];
+    alignas(64) float xi0[P], xi1[P], xi2[P], xi3[P];
+    for (int d = 0; d < P; ++d) {
+        yr0[d] = y_row_base[0 * P + d];
+        yr1[d] = y_row_base[1 * P + d];
+        yr2[d] = y_row_base[2 * P + d];
+        yr3[d] = y_row_base[3 * P + d];
+        xi0[d] = X_i_base[0 * P + d];
+        xi1[d] = X_i_base[1 * P + d];
+        xi2[d] = X_i_base[2 * P + d];
+        xi3[d] = X_i_base[3 * P + d];
+    }
+    for (int jj = 0; jj < j_len; ++jj) {
+        const float k0 = fp16_to_f32(s0[jj]);
+        const float k1 = fp16_to_f32(s1[jj]);
+        const float k2 = fp16_to_f32(s2[jj]);
+        const float k3 = fp16_to_f32(s3[jj]);
+        const float* __restrict__ xj = X_j + static_cast<size_t>(jj) * P;
+        float* __restrict__ yc = y_col + static_cast<size_t>(jj) * P;
+        #pragma omp simd
+        for (int d = 0; d < P; ++d) {
+            const float xjd = xj[d];
+            yr0[d] += k0 * xjd;
+            yr1[d] += k1 * xjd;
+            yr2[d] += k2 * xjd;
+            yr3[d] += k3 * xjd;
+            yc[d]  += k0 * xi0[d] + k1 * xi1[d] + k2 * xi2[d] + k3 * xi3[d];
+        }
+    }
+    for (int d = 0; d < P; ++d) {
+        y_row_base[0 * P + d] = yr0[d];
+        y_row_base[1 * P + d] = yr1[d];
+        y_row_base[2 * P + d] = yr2[d];
+        y_row_base[3 * P + d] = yr3[d];
+    }
+}
+
+#if GCTA_CPU_x86 && (defined(__GNUC__) || defined(__clang__))
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__F16C__) && defined(__FMA__)
+#define GCTA_PCA_AVX512_ATTR
+#else
+#define GCTA_PCA_AVX512_ATTR __attribute__((target("avx512f,avx512bw,avx512vl,f16c,fma"), noinline))
+#endif
+
+GCTA_PCA_AVX512_ATTR
+inline void packed_f16_kernel_1row_avx512_16(
+    const GrmFp16* __restrict__ src,
+    int j_len,
+    const float* __restrict__ X_j,
+    const float* __restrict__ X_i,
+    float* __restrict__ y_row,
+    float* __restrict__ y_col) noexcept
+{
+    __m512 yr = _mm512_load_ps(y_row);
+    const __m512 xi = _mm512_load_ps(X_i);
+    int jj = 0;
+    alignas(64) float kv[16];
+    for (; jj + 16 <= j_len; jj += 16) {
+        const __m512 kvec = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + jj)));
+        _mm512_store_ps(kv, kvec);
+        for (int t = 0; t < 16; ++t) {
+            const size_t off = static_cast<size_t>(jj + t) * 16;
+            const __m512 kb = _mm512_set1_ps(kv[t]);
+            const __m512 xj = _mm512_load_ps(X_j + off);
+            __m512 yc = _mm512_load_ps(y_col + off);
+            yr = _mm512_fmadd_ps(kb, xj, yr);
+            yc = _mm512_fmadd_ps(kb, xi, yc);
+            _mm512_store_ps(y_col + off, yc);
+        }
+    }
+    for (; jj < j_len; ++jj) {
+        const __m512 kb = _mm512_set1_ps(fp16_to_f32(src[jj]));
+        const size_t off = static_cast<size_t>(jj) * 16;
+        const __m512 xj = _mm512_load_ps(X_j + off);
+        __m512 yc = _mm512_load_ps(y_col + off);
+        yr = _mm512_fmadd_ps(kb, xj, yr);
+        yc = _mm512_fmadd_ps(kb, xi, yc);
+        _mm512_store_ps(y_col + off, yc);
+    }
+    _mm512_store_ps(y_row, yr);
+}
+
+GCTA_PCA_AVX512_ATTR
+inline void packed_f16_kernel_1row_avx512_32(
+    const GrmFp16* __restrict__ src,
+    int j_len,
+    const float* __restrict__ X_j,
+    const float* __restrict__ X_i,
+    float* __restrict__ y_row,
+    float* __restrict__ y_col) noexcept
+{
+    __m512 yr_lo = _mm512_load_ps(y_row);
+    __m512 yr_hi = _mm512_load_ps(y_row + 16);
+    const __m512 xi_lo = _mm512_load_ps(X_i);
+    const __m512 xi_hi = _mm512_load_ps(X_i + 16);
+    int jj = 0;
+    alignas(64) float kv[16];
+    for (; jj + 16 <= j_len; jj += 16) {
+        const __m512 kvec = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + jj)));
+        _mm512_store_ps(kv, kvec);
+        for (int t = 0; t < 16; ++t) {
+            const size_t off = static_cast<size_t>(jj + t) * 32;
+            const __m512 kb = _mm512_set1_ps(kv[t]);
+            const __m512 xj_lo = _mm512_load_ps(X_j + off);
+            const __m512 xj_hi = _mm512_load_ps(X_j + off + 16);
+            __m512 yc_lo = _mm512_load_ps(y_col + off);
+            __m512 yc_hi = _mm512_load_ps(y_col + off + 16);
+            yr_lo = _mm512_fmadd_ps(kb, xj_lo, yr_lo);
+            yr_hi = _mm512_fmadd_ps(kb, xj_hi, yr_hi);
+            yc_lo = _mm512_fmadd_ps(kb, xi_lo, yc_lo);
+            yc_hi = _mm512_fmadd_ps(kb, xi_hi, yc_hi);
+            _mm512_store_ps(y_col + off, yc_lo);
+            _mm512_store_ps(y_col + off + 16, yc_hi);
+        }
+    }
+    for (; jj < j_len; ++jj) {
+        const __m512 kb = _mm512_set1_ps(fp16_to_f32(src[jj]));
+        const size_t off = static_cast<size_t>(jj) * 32;
+        const __m512 xj_lo = _mm512_load_ps(X_j + off);
+        const __m512 xj_hi = _mm512_load_ps(X_j + off + 16);
+        __m512 yc_lo = _mm512_load_ps(y_col + off);
+        __m512 yc_hi = _mm512_load_ps(y_col + off + 16);
+        yr_lo = _mm512_fmadd_ps(kb, xj_lo, yr_lo);
+        yr_hi = _mm512_fmadd_ps(kb, xj_hi, yr_hi);
+        yc_lo = _mm512_fmadd_ps(kb, xi_lo, yc_lo);
+        yc_hi = _mm512_fmadd_ps(kb, xi_hi, yc_hi);
+        _mm512_store_ps(y_col + off, yc_lo);
+        _mm512_store_ps(y_col + off + 16, yc_hi);
+    }
+    _mm512_store_ps(y_row, yr_lo);
+    _mm512_store_ps(y_row + 16, yr_hi);
+}
+
+GCTA_PCA_AVX512_ATTR
+inline void packed_f16_kernel_4row_avx512_16(
+    const GrmFp16* __restrict__ s0,
+    const GrmFp16* __restrict__ s1,
+    const GrmFp16* __restrict__ s2,
+    const GrmFp16* __restrict__ s3,
+    int j_len,
+    const float* __restrict__ X_j,
+    const float* __restrict__ X_i_base,
+    float* __restrict__ y_row_base,
+    float* __restrict__ y_col) noexcept
+{
+    __m512 yr0 = _mm512_load_ps(y_row_base + 0 * 16);
+    __m512 yr1 = _mm512_load_ps(y_row_base + 1 * 16);
+    __m512 yr2 = _mm512_load_ps(y_row_base + 2 * 16);
+    __m512 yr3 = _mm512_load_ps(y_row_base + 3 * 16);
+    const __m512 xi0 = _mm512_load_ps(X_i_base + 0 * 16);
+    const __m512 xi1 = _mm512_load_ps(X_i_base + 1 * 16);
+    const __m512 xi2 = _mm512_load_ps(X_i_base + 2 * 16);
+    const __m512 xi3 = _mm512_load_ps(X_i_base + 3 * 16);
+
+    int jj = 0;
+    alignas(64) float kv0[16], kv1[16], kv2[16], kv3[16];
+    for (; jj + 16 <= j_len; jj += 16) {
+        _mm512_store_ps(kv0, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + jj))));
+        _mm512_store_ps(kv1, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + jj))));
+        _mm512_store_ps(kv2, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s2 + jj))));
+        _mm512_store_ps(kv3, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s3 + jj))));
+        for (int t = 0; t < 16; ++t) {
+            const size_t off = static_cast<size_t>(jj + t) * 16;
+            const __m512 xj = _mm512_load_ps(X_j + off);
+            __m512 yc = _mm512_load_ps(y_col + off);
+            const __m512 k0 = _mm512_set1_ps(kv0[t]);
+            yr0 = _mm512_fmadd_ps(k0, xj, yr0);
+            yc  = _mm512_fmadd_ps(k0, xi0, yc);
+            const __m512 k1 = _mm512_set1_ps(kv1[t]);
+            yr1 = _mm512_fmadd_ps(k1, xj, yr1);
+            yc  = _mm512_fmadd_ps(k1, xi1, yc);
+            const __m512 k2 = _mm512_set1_ps(kv2[t]);
+            yr2 = _mm512_fmadd_ps(k2, xj, yr2);
+            yc  = _mm512_fmadd_ps(k2, xi2, yc);
+            const __m512 k3 = _mm512_set1_ps(kv3[t]);
+            yr3 = _mm512_fmadd_ps(k3, xj, yr3);
+            yc  = _mm512_fmadd_ps(k3, xi3, yc);
+            _mm512_store_ps(y_col + off, yc);
+        }
+    }
+    for (; jj < j_len; ++jj) {
+        const size_t off = static_cast<size_t>(jj) * 16;
+        const __m512 xj = _mm512_load_ps(X_j + off);
+        __m512 yc = _mm512_load_ps(y_col + off);
+        const __m512 k0 = _mm512_set1_ps(fp16_to_f32(s0[jj]));
+        yr0 = _mm512_fmadd_ps(k0, xj, yr0);
+        yc  = _mm512_fmadd_ps(k0, xi0, yc);
+        const __m512 k1 = _mm512_set1_ps(fp16_to_f32(s1[jj]));
+        yr1 = _mm512_fmadd_ps(k1, xj, yr1);
+        yc  = _mm512_fmadd_ps(k1, xi1, yc);
+        const __m512 k2 = _mm512_set1_ps(fp16_to_f32(s2[jj]));
+        yr2 = _mm512_fmadd_ps(k2, xj, yr2);
+        yc  = _mm512_fmadd_ps(k2, xi2, yc);
+        const __m512 k3 = _mm512_set1_ps(fp16_to_f32(s3[jj]));
+        yr3 = _mm512_fmadd_ps(k3, xj, yr3);
+        yc  = _mm512_fmadd_ps(k3, xi3, yc);
+        _mm512_store_ps(y_col + off, yc);
+    }
+    _mm512_store_ps(y_row_base + 0 * 16, yr0);
+    _mm512_store_ps(y_row_base + 1 * 16, yr1);
+    _mm512_store_ps(y_row_base + 2 * 16, yr2);
+    _mm512_store_ps(y_row_base + 3 * 16, yr3);
+}
+
+GCTA_PCA_AVX512_ATTR
+inline void packed_f16_kernel_4row_avx512_32(
+    const GrmFp16* __restrict__ s0,
+    const GrmFp16* __restrict__ s1,
+    const GrmFp16* __restrict__ s2,
+    const GrmFp16* __restrict__ s3,
+    int j_len,
+    const float* __restrict__ X_j,
+    const float* __restrict__ X_i_base,
+    float* __restrict__ y_row_base,
+    float* __restrict__ y_col) noexcept
+{
+    __m512 yr0_lo = _mm512_load_ps(y_row_base + 0 * 32);
+    __m512 yr0_hi = _mm512_load_ps(y_row_base + 0 * 32 + 16);
+    __m512 yr1_lo = _mm512_load_ps(y_row_base + 1 * 32);
+    __m512 yr1_hi = _mm512_load_ps(y_row_base + 1 * 32 + 16);
+    __m512 yr2_lo = _mm512_load_ps(y_row_base + 2 * 32);
+    __m512 yr2_hi = _mm512_load_ps(y_row_base + 2 * 32 + 16);
+    __m512 yr3_lo = _mm512_load_ps(y_row_base + 3 * 32);
+    __m512 yr3_hi = _mm512_load_ps(y_row_base + 3 * 32 + 16);
+    const __m512 xi0_lo = _mm512_load_ps(X_i_base + 0 * 32);
+    const __m512 xi0_hi = _mm512_load_ps(X_i_base + 0 * 32 + 16);
+    const __m512 xi1_lo = _mm512_load_ps(X_i_base + 1 * 32);
+    const __m512 xi1_hi = _mm512_load_ps(X_i_base + 1 * 32 + 16);
+    const __m512 xi2_lo = _mm512_load_ps(X_i_base + 2 * 32);
+    const __m512 xi2_hi = _mm512_load_ps(X_i_base + 2 * 32 + 16);
+    const __m512 xi3_lo = _mm512_load_ps(X_i_base + 3 * 32);
+    const __m512 xi3_hi = _mm512_load_ps(X_i_base + 3 * 32 + 16);
+
+    int jj = 0;
+    alignas(64) float kv0[16], kv1[16], kv2[16], kv3[16];
+    for (; jj + 16 <= j_len; jj += 16) {
+        _mm512_store_ps(kv0, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + jj))));
+        _mm512_store_ps(kv1, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + jj))));
+        _mm512_store_ps(kv2, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s2 + jj))));
+        _mm512_store_ps(kv3, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s3 + jj))));
+        for (int t = 0; t < 16; ++t) {
+            const size_t off = static_cast<size_t>(jj + t) * 32;
+            const __m512 xj_lo = _mm512_load_ps(X_j + off);
+            const __m512 xj_hi = _mm512_load_ps(X_j + off + 16);
+            __m512 yc_lo = _mm512_load_ps(y_col + off);
+            __m512 yc_hi = _mm512_load_ps(y_col + off + 16);
+            const __m512 k0 = _mm512_set1_ps(kv0[t]);
+            yr0_lo = _mm512_fmadd_ps(k0, xj_lo, yr0_lo);
+            yr0_hi = _mm512_fmadd_ps(k0, xj_hi, yr0_hi);
+            yc_lo  = _mm512_fmadd_ps(k0, xi0_lo, yc_lo);
+            yc_hi  = _mm512_fmadd_ps(k0, xi0_hi, yc_hi);
+            const __m512 k1 = _mm512_set1_ps(kv1[t]);
+            yr1_lo = _mm512_fmadd_ps(k1, xj_lo, yr1_lo);
+            yr1_hi = _mm512_fmadd_ps(k1, xj_hi, yr1_hi);
+            yc_lo  = _mm512_fmadd_ps(k1, xi1_lo, yc_lo);
+            yc_hi  = _mm512_fmadd_ps(k1, xi1_hi, yc_hi);
+            const __m512 k2 = _mm512_set1_ps(kv2[t]);
+            yr2_lo = _mm512_fmadd_ps(k2, xj_lo, yr2_lo);
+            yr2_hi = _mm512_fmadd_ps(k2, xj_hi, yr2_hi);
+            yc_lo  = _mm512_fmadd_ps(k2, xi2_lo, yc_lo);
+            yc_hi  = _mm512_fmadd_ps(k2, xi2_hi, yc_hi);
+            const __m512 k3 = _mm512_set1_ps(kv3[t]);
+            yr3_lo = _mm512_fmadd_ps(k3, xj_lo, yr3_lo);
+            yr3_hi = _mm512_fmadd_ps(k3, xj_hi, yr3_hi);
+            yc_lo  = _mm512_fmadd_ps(k3, xi3_lo, yc_lo);
+            yc_hi  = _mm512_fmadd_ps(k3, xi3_hi, yc_hi);
+            _mm512_store_ps(y_col + off, yc_lo);
+            _mm512_store_ps(y_col + off + 16, yc_hi);
+        }
+    }
+    for (; jj < j_len; ++jj) {
+        const size_t off = static_cast<size_t>(jj) * 32;
+        const __m512 xj_lo = _mm512_load_ps(X_j + off);
+        const __m512 xj_hi = _mm512_load_ps(X_j + off + 16);
+        __m512 yc_lo = _mm512_load_ps(y_col + off);
+        __m512 yc_hi = _mm512_load_ps(y_col + off + 16);
+        const __m512 k0 = _mm512_set1_ps(fp16_to_f32(s0[jj]));
+        yr0_lo = _mm512_fmadd_ps(k0, xj_lo, yr0_lo);
+        yr0_hi = _mm512_fmadd_ps(k0, xj_hi, yr0_hi);
+        yc_lo  = _mm512_fmadd_ps(k0, xi0_lo, yc_lo);
+        yc_hi  = _mm512_fmadd_ps(k0, xi0_hi, yc_hi);
+        const __m512 k1 = _mm512_set1_ps(fp16_to_f32(s1[jj]));
+        yr1_lo = _mm512_fmadd_ps(k1, xj_lo, yr1_lo);
+        yr1_hi = _mm512_fmadd_ps(k1, xj_hi, yr1_hi);
+        yc_lo  = _mm512_fmadd_ps(k1, xi1_lo, yc_lo);
+        yc_hi  = _mm512_fmadd_ps(k1, xi1_hi, yc_hi);
+        const __m512 k2 = _mm512_set1_ps(fp16_to_f32(s2[jj]));
+        yr2_lo = _mm512_fmadd_ps(k2, xj_lo, yr2_lo);
+        yr2_hi = _mm512_fmadd_ps(k2, xj_hi, yr2_hi);
+        yc_lo  = _mm512_fmadd_ps(k2, xi2_lo, yc_lo);
+        yc_hi  = _mm512_fmadd_ps(k2, xi2_hi, yc_hi);
+        const __m512 k3 = _mm512_set1_ps(fp16_to_f32(s3[jj]));
+        yr3_lo = _mm512_fmadd_ps(k3, xj_lo, yr3_lo);
+        yr3_hi = _mm512_fmadd_ps(k3, xj_hi, yr3_hi);
+        yc_lo  = _mm512_fmadd_ps(k3, xi3_lo, yc_lo);
+        yc_hi  = _mm512_fmadd_ps(k3, xi3_hi, yc_hi);
+        _mm512_store_ps(y_col + off, yc_lo);
+        _mm512_store_ps(y_col + off + 16, yc_hi);
+    }
+    _mm512_store_ps(y_row_base + 0 * 32, yr0_lo);
+    _mm512_store_ps(y_row_base + 0 * 32 + 16, yr0_hi);
+    _mm512_store_ps(y_row_base + 1 * 32, yr1_lo);
+    _mm512_store_ps(y_row_base + 1 * 32 + 16, yr1_hi);
+    _mm512_store_ps(y_row_base + 2 * 32, yr2_lo);
+    _mm512_store_ps(y_row_base + 2 * 32 + 16, yr2_hi);
+    _mm512_store_ps(y_row_base + 3 * 32, yr3_lo);
+    _mm512_store_ps(y_row_base + 3 * 32 + 16, yr3_hi);
+}
+#undef GCTA_PCA_AVX512_ATTR
+#endif
+
+template <int P>
+inline void packed_f16_kernel_1row(
+    const GrmFp16* __restrict__ src,
+    int j_len,
+    const float* __restrict__ X_j,
+    const float* __restrict__ X_i,
+    float* __restrict__ y_row,
+    float* __restrict__ y_col,
+    bool use_avx512) noexcept
+{
+#if GCTA_CPU_x86 && (defined(__GNUC__) || defined(__clang__))
+    if (use_avx512) {
+        if constexpr (P == 16) {
+            packed_f16_kernel_1row_avx512_16(src, j_len, X_j, X_i, y_row, y_col);
+            return;
+        } else if constexpr (P == 32) {
+            packed_f16_kernel_1row_avx512_32(src, j_len, X_j, X_i, y_row, y_col);
+            return;
+        }
+    }
+#else
+    (void)use_avx512;
+#endif
+    packed_f16_kernel_1row_portable<P>(src, j_len, X_j, X_i, y_row, y_col);
+}
+
+template <int P>
+inline void packed_f16_kernel_4row(
+    const GrmFp16* __restrict__ s0,
+    const GrmFp16* __restrict__ s1,
+    const GrmFp16* __restrict__ s2,
+    const GrmFp16* __restrict__ s3,
+    int j_len,
+    const float* __restrict__ X_j,
+    const float* __restrict__ X_i_base,
+    float* __restrict__ y_row_base,
+    float* __restrict__ y_col,
+    bool use_avx512) noexcept
+{
+#if GCTA_CPU_x86 && (defined(__GNUC__) || defined(__clang__))
+    if (use_avx512) {
+        if constexpr (P == 16) {
+            packed_f16_kernel_4row_avx512_16(s0, s1, s2, s3, j_len, X_j, X_i_base, y_row_base, y_col);
+            return;
+        } else if constexpr (P == 32) {
+            packed_f16_kernel_4row_avx512_32(s0, s1, s2, s3, j_len, X_j, X_i_base, y_row_base, y_col);
+            return;
+        }
+    }
+#else
+    (void)use_avx512;
+#endif
+    packed_f16_kernel_4row_portable<P>(s0, s1, s2, s3, j_len, X_j, X_i_base, y_row_base, y_col);
+}
+
+template <int P>
+inline void packed_f16_symm_panel_loop(
+    int n,
+    int cols,
+    int j_block,
+    const GrmFp16* base,
+    const float* diag_ptr,
+    const float* X_ptr,
+    Eigen::Index ldX,
+    float* Y_ptr,
+    Eigen::Index ldY)
+{
+    AlignedRawBuffer<float, 64> X_rm(static_cast<size_t>(n) * P);
+    AlignedRawBuffer<float, 64> Y_row(static_cast<size_t>(n) * P);
+    AlignedRawBuffer<float, 64> Y_col(static_cast<size_t>(n) * P);
+
+    const int JB = j_block;
+    const int n_slabs = (n + JB - 1) / JB;
+    std::vector<std::mutex> slab_locks(static_cast<size_t>(std::max(1, n_slabs)));
+    const bool use_avx512 = packed_f16_has_avx512();
+    const int use_nt = std::min(std::max(1, omp_get_max_threads()), n);
+
+    for (int p0 = 0; p0 < cols; p0 += P) {
+        const int p_len = std::min(P, cols - p0);
+        std::vector<int> bounds;
+
+        #pragma omp parallel num_threads(use_nt)
+        {
+            const int tid = omp_get_thread_num();
+            const int nt  = omp_get_num_threads();
+
+            #pragma omp single nowait
+            {
+                bounds = triangular_row_partition(n, nt);
+            }
+
+            // Phase 1: transpose ColMajor X[:, p0..p0+p_len) -> RowMajor X_rm (n x P, padded with 0)
+            // and zero Y_col in disjoint row slices.
+            const int row_lo = static_cast<int>((static_cast<int64_t>(n) * tid) / nt);
+            const int row_hi = static_cast<int>((static_cast<int64_t>(n) * (tid + 1)) / nt);
+            float* const x_rm_ptr = X_rm.data();
+            float* const y_col_ptr = Y_col.data();
+            float* const y_row_ptr = Y_row.data();
+
+            for (int i = row_lo; i < row_hi; ++i) {
+                float* __restrict__ xrow = x_rm_ptr + static_cast<size_t>(i) * P;
+                for (int d = 0; d < p_len; ++d) {
+                    xrow[d] = X_ptr[i + static_cast<Eigen::Index>(p0 + d) * ldX];
+                }
+                for (int d = p_len; d < P; ++d) {
+                    xrow[d] = 0.0f;
+                }
+            }
+            if (row_hi > row_lo) {
+                std::memset(y_col_ptr + static_cast<size_t>(row_lo) * P, 0,
+                            static_cast<size_t>(row_hi - row_lo) * P * sizeof(float));
+            }
+
+            #pragma omp barrier
+
+            // Phase 2: triangular-partitioned single pass over strict-lower packed FP16 rows.
+            const int num_parts = static_cast<int>(bounds.size()) - 1;
+            const int r_lo = (tid < num_parts) ? bounds[static_cast<size_t>(tid)] : n;
+            const int r_hi = (tid < num_parts) ? bounds[static_cast<size_t>(tid + 1)] : n;
+
+            for (int i = r_lo; i < r_hi; ++i) {
+                const float dv = diag_ptr[i];
+                const float* __restrict__ xi = x_rm_ptr + static_cast<size_t>(i) * P;
+                float* __restrict__ yr = y_row_ptr + static_cast<size_t>(i) * P;
+                #pragma omp simd
+                for (int d = 0; d < P; ++d) {
+                    yr[d] = dv * xi[d];
+                }
+            }
+
+            const int n_slabs_t = (r_hi > 1) ? ((r_hi - 2) / JB + 1) : 0;
+            if (n_slabs_t > 0 && r_lo < r_hi) {
+                AlignedRawBuffer<float, 64> y_col_loc(static_cast<size_t>(JB) * P);
+                const int offset = (tid * 7) % n_slabs_t;
+                for (int step = 0; step < n_slabs_t; ++step) {
+                    const int s = (step + offset) % n_slabs_t;
+                    const int j0 = s * JB;
+                    const int j1 = std::min(n, j0 + JB);
+                    const int i_start = std::max(r_lo, j0 + 1);
+                    if (i_start >= r_hi) continue;
+                    const int j_len = j1 - j0;
+                    std::memset(y_col_loc.data(), 0, static_cast<size_t>(j_len) * P * sizeof(float));
+
+                    const float* const x_j_ptr = x_rm_ptr + static_cast<size_t>(j0) * P;
+
+                    // (a) Diagonal-straddling rows: j0 < i < min(r_hi, j1)
+                    const int i_diag_end = std::min(r_hi, j1);
+                    for (int i = i_start; i < i_diag_end; ++i) {
+                        const GrmFp16* src_i = base + static_cast<size_t>(i) * (i + 1) / 2 + j0;
+                        const int len = i - j0;
+                        packed_f16_kernel_1row<P>(
+                            src_i, len, x_j_ptr,
+                            x_rm_ptr + static_cast<size_t>(i) * P,
+                            y_row_ptr + static_cast<size_t>(i) * P,
+                            y_col_loc.data(), use_avx512);
+                    }
+
+                    // (b) Rectangular rows: i in [max(i_start, j1), r_hi), 4 rows at a time
+                    int i = std::max(i_start, j1);
+                    for (; i + 3 < r_hi; i += 4) {
+                        const GrmFp16* s0 = base + static_cast<size_t>(i) * (i + 1) / 2 + j0;
+                        const GrmFp16* s1 = base + static_cast<size_t>(i + 1) * (i + 2) / 2 + j0;
+                        const GrmFp16* s2 = base + static_cast<size_t>(i + 2) * (i + 3) / 2 + j0;
+                        const GrmFp16* s3 = base + static_cast<size_t>(i + 3) * (i + 4) / 2 + j0;
+                        packed_f16_kernel_4row<P>(
+                            s0, s1, s2, s3, j_len, x_j_ptr,
+                            x_rm_ptr + static_cast<size_t>(i) * P,
+                            y_row_ptr + static_cast<size_t>(i) * P,
+                            y_col_loc.data(), use_avx512);
+                    }
+                    for (; i < r_hi; ++i) {
+                        const GrmFp16* src_i = base + static_cast<size_t>(i) * (i + 1) / 2 + j0;
+                        packed_f16_kernel_1row<P>(
+                            src_i, j_len, x_j_ptr,
+                            x_rm_ptr + static_cast<size_t>(i) * P,
+                            y_row_ptr + static_cast<size_t>(i) * P,
+                            y_col_loc.data(), use_avx512);
+                    }
+
+                    // Flush thread-local y_col_loc into shared Y_col[j0..j1) under per-slab mutex.
+                    {
+                        std::lock_guard<std::mutex> lk(slab_locks[static_cast<size_t>(s)]);
+                        float* __restrict__ dst = y_col_ptr + static_cast<size_t>(j0) * P;
+                        const float* __restrict__ src = y_col_loc.data();
+                        const size_t cnt = static_cast<size_t>(j_len) * P;
+                        #pragma omp simd
+                        for (size_t idx = 0; idx < cnt; ++idx) {
+                            dst[idx] += src[idx];
+                        }
+                    }
+                }
+            }
+
+            #pragma omp barrier
+
+            // Phase 3: combine Y_row + Y_col and write back ColMajor Y[:, p0..p0+p_len).
+            for (int i = row_lo; i < row_hi; ++i) {
+                const float* __restrict__ yr = y_row_ptr + static_cast<size_t>(i) * P;
+                const float* __restrict__ yc = y_col_ptr + static_cast<size_t>(i) * P;
+                for (int d = 0; d < p_len; ++d) {
+                    Y_ptr[i + static_cast<Eigen::Index>(p0 + d) * ldY] = yr[d] + yc[d];
+                }
+            }
+        }
+    }
+}
+
+} // namespace detail
+
+inline void PackedGrmFp16::symm_f32_fused(
+    const Eigen::Ref<const Eigen::MatrixXf>& X,
+    Eigen::MatrixXf& Y,
+    double* trace_K_out,
+    double* trace_K2_out) const
+{
+    if (trace_K_out)  *trace_K_out  = trace_K_;
+    if (trace_K2_out) *trace_K2_out = trace_K2_;
+    const int n = n_;
+    const int cols = static_cast<int>(X.cols());
+    if (n == 0 || cols == 0) return;
+
+    const float* X_ptr = X.data();
+    const Eigen::Index ldX = X.outerStride();
+    float* Y_ptr = Y.data();
+    const Eigen::Index ldY = Y.outerStride();
+    const GrmFp16* base = packed_.get();
+    const float* diag_ptr = diag_f32_.data();
+
+    if (cols <= 16) {
+        detail::packed_f16_symm_panel_loop<16>(n, cols, fused_j_block_, base, diag_ptr, X_ptr, ldX, Y_ptr, ldY);
+    } else {
+        detail::packed_f16_symm_panel_loop<32>(n, cols, fused_j_block_, base, diag_ptr, X_ptr, ldX, Y_ptr, ldY);
+    }
+}
+
+namespace detail {
+
+template <typename Elem, bool RawFp16 = false>
+inline Elem symm_large_k_diag_elem(float v) noexcept {
+    if constexpr (std::is_same_v<Elem, uint16_t>) {
+        if constexpr (RawFp16) {
+            const GrmFp16 d = f32_to_fp16(v);
+            uint16_t bits = 0;
+            std::memcpy(&bits, &d, sizeof(bits));
+            return bits;
+        } else {
+            uint16_t b = 0;
+            gcta_f32_to_bf16_rne(&v, &b, 1);
+            return b;
+        }
+    } else {
+        return v;
+    }
+}
+
+template <typename Elem, bool RawFp16 = false>
+inline void unpack_fp16_row_strip(const GrmFp16* src, Elem* dst, size_t n) noexcept {
+    if constexpr (std::is_same_v<Elem, uint16_t>) {
+        if constexpr (RawFp16) {
+            static_assert(sizeof(GrmFp16) == sizeof(uint16_t));
+            if (n > 0) std::memcpy(dst, src, n * sizeof(uint16_t));
+        } else {
+            fp16_to_bf16_rne_vec(src, dst, n);
+        }
+    } else {
+        #pragma omp simd
+        for (size_t lq = 0; lq < n; ++lq) {
+            dst[lq] = fp16_to_f32(src[lq]);
+        }
+    }
+}
+
+template <typename Elem, bool RawFp16 = false>
+inline void unpack_diag_tile_symmetric(
+    const GrmFp16* packed_base,
+    const float* diag_ptr,
+    int rs,
+    int rows_i,
+    Elem* T,
+    gcta_blas_int ldD,
+    size_t base_elem_offset = 0,
+    int unpack_nt = 0) noexcept
+{
+    constexpr int kB = 64;
+    const int nblk = (rows_i + kB - 1) / kB;
+    const int total_upper = nblk * (nblk + 1) / 2;
+    const int eff_nt = (unpack_nt > 0) ? unpack_nt : std::max(1, omp_get_max_threads());
+    #pragma omp parallel for num_threads(eff_nt) schedule(static) if (rows_i >= 128)
+    for (int idx = 0; idx < total_upper; ++idx) {
+        int bj = static_cast<int>((std::sqrt(8.0 * static_cast<double>(idx) + 1.0) - 1.0) * 0.5);
+        while ((bj + 1) * (bj + 2) / 2 <= idx) ++bj;
+        while (bj * (bj + 1) / 2 > idx) --bj;
+        const int bi = idx - bj * (bj + 1) / 2;
+
+        const int r0 = bi * kB, rlen = std::min(rows_i, r0 + kB) - r0;
+        const int c0 = bj * kB, clen = std::min(rows_i, c0 + kB) - c0;
+
+        if (bi < bj) {
+            alignas(64) Elem blk[kB][kB + 4];
+            for (int dc = 0; dc < clen; ++dc) {
+                const int c = c0 + dc, gi = rs + c;
+                const GrmFp16* __restrict__ src =
+                    packed_base + (static_cast<size_t>(gi) * (gi + 1) / 2 - base_elem_offset) + (rs + r0);
+                Elem* __restrict__ dst_col = T + r0 + static_cast<size_t>(c) * static_cast<size_t>(ldD);
+                unpack_fp16_row_strip<Elem, RawFp16>(src, dst_col, static_cast<size_t>(rlen));
+                for (int dr = 0; dr < rlen; ++dr) blk[dr][dc] = dst_col[dr];
+            }
+            for (int dr = 0; dr < rlen; ++dr) {
+                std::memcpy(T + c0 + static_cast<size_t>(r0 + dr) * static_cast<size_t>(ldD),
+                            blk[dr], static_cast<size_t>(clen) * sizeof(Elem));
+            }
+        } else {
+            for (int dc = 0; dc < clen; ++dc) {
+                const int c = c0 + dc, gi = rs + c;
+                const GrmFp16* __restrict__ src =
+                    packed_base + (static_cast<size_t>(gi) * (gi + 1) / 2 - base_elem_offset) + (rs + c0);
+                Elem* __restrict__ dst_col = T + c0 + static_cast<size_t>(c) * static_cast<size_t>(ldD);
+                if (dc > 0) unpack_fp16_row_strip<Elem, RawFp16>(src, dst_col, static_cast<size_t>(dc));
+                dst_col[dc] = symm_large_k_diag_elem<Elem, RawFp16>(diag_ptr[gi]);
+                for (int dr = 0; dr < dc; ++dr) {
+                    T[c + static_cast<size_t>(c0 + dr) * static_cast<size_t>(ldD)] = dst_col[dr];
+                }
+            }
+        }
+    }
+}
+
+template <typename BeginBandsFn, typename BeginPanelSweepFn, typename EndPanelSweepFn,
+          typename AcquireBandFn, typename ReleaseBandFn>
+inline void run_fp16_grm_symm_large_k(
+    int n,
+    const float* diag_ptr,
+    const float* X_ptr, gcta_blas_int ldX,
+    const uint16_t* X_bf16_pre,
+    int cols,
+    float* Y_ptr, gcta_blas_int ldY,
+    bool use_bf16,
+    int band_rows,
+    int col_chunk,
+    int max_gpu_panels,
+    AlignedRawBuffer<uint16_t, 64>& scratch16,
+    AlignedRawBuffer<float, 64>& scratch32,
+    gcta_chunked::MatvecStats* stats,
+    BeginBandsFn&& begin_bands_fn,
+    BeginPanelSweepFn&& begin_panel_sweep_fn,
+    EndPanelSweepFn&& end_panel_sweep_fn,
+    AcquireBandFn&& acquire_band_fn,
+    ReleaseBandFn&& release_band_fn,
+    bool x_16_is_fp16 = false)
+{
+    using Clock = std::chrono::steady_clock;
+    if (n <= 0 || cols <= 0) return;
+
+    const gcta_chunked::MatvecStats stats_init = stats ? *stats : gcta_chunked::MatvecStats{};
+    const int min_tile = std::min(64, n);
+
+    for (bool allow_gpu : {gcta_gpu::has_fp16_hmma(), false}) {
+        const int auto_H = allow_gpu ? 4096 : ((n >= 32768 && cols >= 2048) ? 16384 : 8192);
+        const int H = std::clamp(band_rows > 0 ? band_rows : auto_H, min_tile, n);
+        int C = col_chunk;
+        if (C <= 0) {
+            if (allow_gpu) {
+                C = 4096;
+            } else {
+                const size_t elem_b = use_bf16 ? sizeof(uint16_t) : sizeof(float);
+                const size_t max_elems = ((use_bf16 ? 1ULL : 2ULL) << 30) / elem_b;
+                C = static_cast<int>(std::clamp<size_t>(
+                    (max_elems / static_cast<size_t>(H)) & ~size_t(63), 4096, 65536));
+            }
+        }
+        C = std::clamp(C, min_tile, n);
+
+        auto pad_ld = [&](int dim) noexcept -> int {
+            if (allow_gpu) {
+                int p = ((dim + 15) / 16) * 16;
+                if ((p & 1023) == 0) p += 16;
+                return std::max(dim, p);
+            }
+            return use_bf16 ? (((dim & 2047) == 0) ? (dim + 32) : dim)
+                            : (((dim & 1023) == 0) ? (dim + 16) : dim);
+        };
+
+        std::vector<int> bands;
+        for (int rs = 0; rs < n; rs += H) bands.push_back(rs);
+        bands.push_back(n);
+        int max_rows = 1;
+        for (size_t b = 0; b + 1 < bands.size(); ++b) {
+            max_rows = std::max(max_rows, bands[b + 1] - bands[b]);
+        }
+        const int max_c = std::min(n, C);
+        const size_t pad_cap = allow_gpu ? 31ULL : (use_bf16 ? 32ULL : 16ULL);
+        const size_t max_ld_c = static_cast<size_t>(max_c) + pad_cap;
+        const size_t max_ld_r = static_cast<size_t>(max_rows) + pad_cap;
+        const size_t need_elems = std::max(
+            max_ld_c * static_cast<size_t>(max_rows),
+            max_ld_r * static_cast<size_t>(max_rows));
+
+        gcta_chunked::SymmTileBackend exec;
+        const int panel_cols = exec.init(
+            use_bf16, n, cols, need_elems, allow_gpu, max_gpu_panels, &scratch16, &scratch32);
+        if (allow_gpu && !exec.is_gpu()) continue;
+        if (panel_cols <= 0) continue;
+
+        auto [actual_bands, unpack_nt] = begin_bands_fn(H);
+        const int num_bands = static_cast<int>(actual_bands.size()) - 1;
+
+        bool ok = true;
+        for (int c0 = 0; c0 < cols && ok; c0 += panel_cols) {
+            const int cur_cols = std::min(panel_cols, cols - c0);
+            if (!exec.begin_panel(c0, cur_cols, X_ptr, ldX, X_bf16_pre, Y_ptr, ldY, x_16_is_fp16)) { ok = false; break; }
+            begin_panel_sweep_fn(actual_bands);
+            int slot = 0;
+            for (int b = 0; b < num_bands && ok; ++b) {
+                const int rs = actual_bands[static_cast<size_t>(b)];
+                const int re = actual_bands[static_cast<size_t>(b + 1)];
+                const int rows_i = re - rs;
+                const auto band_view = acquire_band_fn(b, rs, re);
+                const GrmFp16* const band_base = band_view.first;
+                const size_t band_elem_lo = band_view.second;
+
+                for (int cs = 0; cs < rs && ok; cs += C) {
+                    const int cols_j = std::min(rs, cs + C) - cs;
+                    const gcta_blas_int ldT = static_cast<gcta_blas_int>(pad_ld(cols_j));
+                    void* host_slot = exec.acquire_slot(slot);
+                    if (!host_slot) { ok = false; break; }
+
+                    const auto t_u0 = stats ? Clock::now() : Clock::time_point{};
+                    #pragma omp parallel for num_threads(unpack_nt) schedule(static) if (static_cast<size_t>(rows_i) * static_cast<size_t>(cols_j) >= 16384)
+                    for (int lp = 0; lp < rows_i; ++lp) {
+                        const int gi = rs + lp;
+                        const GrmFp16* __restrict__ src =
+                            band_base + (static_cast<size_t>(gi) * (gi + 1) / 2ULL - band_elem_lo) + cs;
+                        if (exec.is_fp16()) {
+                            unpack_fp16_row_strip<uint16_t, true>(src, static_cast<uint16_t*>(host_slot) + static_cast<size_t>(lp) * ldT, cols_j);
+                        } else if (exec.is_16bit()) {
+                            unpack_fp16_row_strip<uint16_t, false>(src, static_cast<uint16_t*>(host_slot) + static_cast<size_t>(lp) * ldT, cols_j);
+                        } else {
+                            unpack_fp16_row_strip<float>(src, static_cast<float*>(host_slot) + static_cast<size_t>(lp) * ldT, cols_j);
+                        }
+                    }
+                    const auto t_g0 = stats ? Clock::now() : Clock::time_point{};
+                    if (stats) stats->unpack_s += std::chrono::duration<double>(t_g0 - t_u0).count();
+                    if (!exec.submit_offdiag(slot, cols_j, rows_i, static_cast<int>(ldT), rs, cs, true)) { ok = false; break; }
+                    if (stats) {
+                        stats->gemm_s += std::chrono::duration<double>(Clock::now() - t_g0).count();
+                        stats->tiles += 1;
+                        stats->gemm_calls += 2;
+                    }
+                    slot ^= 1;
+                }
+                if (!ok) { release_band_fn(b); break; }
+
+                const gcta_blas_int ldD = static_cast<gcta_blas_int>(pad_ld(rows_i));
+                void* host_slot = exec.acquire_slot(slot);
+                if (!host_slot) { release_band_fn(b); ok = false; break; }
+                const auto t_u0 = stats ? Clock::now() : Clock::time_point{};
+                if (exec.is_fp16()) {
+                    unpack_diag_tile_symmetric<uint16_t, true>(band_base, diag_ptr, rs, rows_i, static_cast<uint16_t*>(host_slot), ldD, band_elem_lo, unpack_nt);
+                } else if (exec.is_16bit()) {
+                    unpack_diag_tile_symmetric<uint16_t, false>(band_base, diag_ptr, rs, rows_i, static_cast<uint16_t*>(host_slot), ldD, band_elem_lo, unpack_nt);
+                } else {
+                    unpack_diag_tile_symmetric<float>(band_base, diag_ptr, rs, rows_i, static_cast<float*>(host_slot), ldD, band_elem_lo, unpack_nt);
+                }
+                const auto t_g0 = stats ? Clock::now() : Clock::time_point{};
+                if (stats) stats->unpack_s += std::chrono::duration<double>(t_g0 - t_u0).count();
+                if (!exec.submit_diag(slot, rows_i, static_cast<int>(ldD), rs)) { ok = false; }
+                if (stats) {
+                    stats->gemm_s += std::chrono::duration<double>(Clock::now() - t_g0).count();
+                    stats->tiles += 1;
+                    stats->gemm_calls += 1;
+                }
+                slot ^= 1;
+                release_band_fn(b);
+            }
+            end_panel_sweep_fn();
+            if (ok && !exec.finish_panel(c0, cur_cols, Y_ptr, ldY)) ok = false;
+        }
+        if (ok) return;
+        exec.release();
+        if (stats) *stats = stats_init;
+        gcta_chunked::detail::parallel_zero_colmajor(Y_ptr, ldY, n, cols);
+        if (!allow_gpu) break;
+    }
+}
+
+} // namespace detail
+
+inline void PackedGrmFp16::symm_large_k(
+    const float* X_ptr, gcta_blas_int ldX,
+    const uint16_t* X_bf16_pre,
+    int cols,
+    float* Y_ptr, gcta_blas_int ldY,
+    bool use_bf16,
+    int band_rows,
+    int col_chunk,
+    double* trace_K_out,
+    double* trace_K2_out,
+    gcta_chunked::MatvecStats* stats,
+    bool x_16_is_fp16) const
+{
+    if (trace_K_out) *trace_K_out = trace_K_;
+    if (trace_K2_out) *trace_K2_out = trace_K2_;
+    if (n_ <= 0 || cols <= 0) return;
+
+    gcta_chunked::detail::parallel_zero_colmajor(Y_ptr, ldY, n_, cols);
+    if (use_bf16) strip_scratch_f32_.reset(); else strip_scratch_bf16_.reset();
+    const int unpack_nt = std::max(1, omp_get_max_threads());
+
+    detail::run_fp16_grm_symm_large_k(
+        n_, diag_f32_.data(), X_ptr, ldX, X_bf16_pre, cols, Y_ptr, ldY,
+        use_bf16, band_rows, col_chunk, /*max_gpu_panels=*/0,
+        strip_scratch_bf16_, strip_scratch_f32_, stats,
+        [&](int H) {
+            std::vector<int> bands;
+            for (int rs = 0; rs < n_; rs += H) bands.push_back(rs);
+            bands.push_back(n_);
+            return std::make_pair(std::move(bands), unpack_nt);
+        },
+        [](const std::vector<int>&) {},
+        []() {},
+        [&](int, int, int) { return std::make_pair(packed_.get(), size_t{0}); },
+        [](int) {},
+        x_16_is_fp16);
+}
 
 struct PackedGrmFp16Handle {
     gcta_chunked::TileReader reader;
@@ -1810,8 +3279,315 @@ struct PackedGrmFp16Handle {
     double m_snps = -1.0;
     double trace_K = 0.0;
     double trace_K2 = 0.0;
+    uint64_t id_hash = 0;
     int chunk_rows = 0;
 };
+
+namespace detail {
+
+inline std::vector<int> band_row_partition(int rs, int re, int num_parts) {
+    std::vector<int> bounds(1, rs);
+    if (re <= rs) return bounds;
+    const size_t e0 = static_cast<size_t>(rs) * (rs + 1) / 2ULL;
+    const size_t e1 = static_cast<size_t>(re) * (re + 1) / 2ULL;
+    const size_t total = e1 - e0;
+    int cur = rs;
+    for (int p = 1; p < num_parts && cur < re; ++p) {
+        const size_t target_elems = e0 + (total * static_cast<size_t>(p)) / static_cast<size_t>(num_parts);
+        const int nxt = row_bound_for_cumulative(target_elems, cur, re);
+        bounds.push_back(nxt);
+        cur = nxt;
+        if (cur >= re) break;
+    }
+    if (bounds.back() < re) bounds.push_back(re);
+    return bounds;
+}
+
+template <int P, typename ReaderFn>
+inline void packed_f16_symm_panel_loop_stream(
+    int n,
+    int cols,
+    int j_block,
+    const std::vector<int>& bands,
+    int use_nt,
+    gcta_chunked::TileSweep* sweep,
+    ReaderFn&& acquire_band_fn,
+    const float* diag_ptr,
+    const float* X_ptr,
+    Eigen::Index ldX,
+    float* Y_ptr,
+    Eigen::Index ldY)
+{
+    gcta_chunked::detail::parallel_zero_colmajor(Y_ptr, ldY, n, cols);
+    const int num_bands = static_cast<int>(bands.size()) - 1;
+    if (num_bands <= 0 || n <= 0 || cols <= 0) return;
+
+    int max_band_rows = 1;
+    for (int b = 0; b < num_bands; ++b) {
+        max_band_rows = std::max(max_band_rows, bands[static_cast<size_t>(b + 1)] - bands[static_cast<size_t>(b)]);
+    }
+
+    const int n_panels = (cols + P - 1) / P;
+    const size_t panel_elems = static_cast<size_t>(n) * P;
+    AlignedRawBuffer<float, 64> X_panels(static_cast<size_t>(n_panels) * panel_elems);
+    AlignedRawBuffer<float, 64> Y_row(static_cast<size_t>(max_band_rows) * P);
+    AlignedRawBuffer<float, 64> Y_col(panel_elems);
+
+    #pragma omp parallel num_threads(use_nt)
+    {
+        const int tid = omp_get_thread_num();
+        const int nt  = omp_get_num_threads();
+        const int row_lo = static_cast<int>((static_cast<int64_t>(n) * tid) / nt);
+        const int row_hi = static_cast<int>((static_cast<int64_t>(n) * (tid + 1)) / nt);
+        for (int p = 0; p < n_panels; ++p) {
+            const int p0 = p * P;
+            const int p_len = std::min(P, cols - p0);
+            float* const xp = X_panels.data() + static_cast<size_t>(p) * panel_elems;
+            for (int i = row_lo; i < row_hi; ++i) {
+                float* __restrict__ xrow = xp + static_cast<size_t>(i) * P;
+                for (int d = 0; d < p_len; ++d) {
+                    xrow[d] = X_ptr[i + static_cast<Eigen::Index>(p0 + d) * ldX];
+                }
+                for (int d = p_len; d < P; ++d) {
+                    xrow[d] = 0.0f;
+                }
+            }
+        }
+    }
+
+    const int JB = j_block;
+    const bool use_avx512 = packed_f16_has_avx512();
+
+    for (int b = 0; b < num_bands; ++b) {
+        const int rs = bands[static_cast<size_t>(b)];
+        const int re = bands[static_cast<size_t>(b + 1)];
+        const int rows_i = re - rs;
+        if (sweep) sweep->acquire(b);
+        const auto band_info = acquire_band_fn(b, rs, re);
+        const GrmFp16* const band_base = band_info.first;
+        const size_t band_elem_lo = band_info.second;
+
+        const int n_slabs_b = (re > 1) ? ((re - 2) / JB + 1) : 0;
+        std::vector<std::mutex> slab_locks(static_cast<size_t>(std::max(1, n_slabs_b)));
+        std::vector<int> bounds = band_row_partition(rs, re, use_nt);
+
+        for (int p = 0; p < n_panels; ++p) {
+            const int p0 = p * P;
+            const int p_len = std::min(P, cols - p0);
+            const float* const x_rm_ptr = X_panels.data() + static_cast<size_t>(p) * panel_elems;
+            float* const y_col_ptr = Y_col.data();
+            float* const y_row_ptr = Y_row.data();
+
+            #pragma omp parallel num_threads(use_nt)
+            {
+                const int tid = omp_get_thread_num();
+                const int nt  = omp_get_num_threads();
+
+                const int c_lo = static_cast<int>((static_cast<int64_t>(re) * tid) / nt);
+                const int c_hi = static_cast<int>((static_cast<int64_t>(re) * (tid + 1)) / nt);
+                if (c_hi > c_lo) {
+                    std::memset(y_col_ptr + static_cast<size_t>(c_lo) * P, 0,
+                                static_cast<size_t>(c_hi - c_lo) * P * sizeof(float));
+                }
+
+                #pragma omp barrier
+
+                const int num_parts = static_cast<int>(bounds.size()) - 1;
+                const int r_lo = (tid < num_parts) ? bounds[static_cast<size_t>(tid)] : re;
+                const int r_hi = (tid < num_parts) ? bounds[static_cast<size_t>(tid + 1)] : re;
+
+                for (int i = r_lo; i < r_hi; ++i) {
+                    const float dv = diag_ptr[i];
+                    const float* __restrict__ xi = x_rm_ptr + static_cast<size_t>(i) * P;
+                    float* __restrict__ yr = y_row_ptr + static_cast<size_t>(i - rs) * P;
+                    #pragma omp simd
+                    for (int d = 0; d < P; ++d) {
+                        yr[d] = dv * xi[d];
+                    }
+                }
+
+                const int n_slabs_t = (r_hi > 1) ? ((r_hi - 2) / JB + 1) : 0;
+                if (n_slabs_t > 0 && r_lo < r_hi) {
+                    AlignedRawBuffer<float, 64> y_col_loc(static_cast<size_t>(JB) * P);
+                    const int offset = (tid * 7) % n_slabs_t;
+                    for (int step = 0; step < n_slabs_t; ++step) {
+                        const int s = (step + offset) % n_slabs_t;
+                        const int j0 = s * JB;
+                        const int j1 = std::min(re, j0 + JB);
+                        const int i_start = std::max(r_lo, j0 + 1);
+                        if (i_start >= r_hi) continue;
+                        const int j_len = j1 - j0;
+                        std::memset(y_col_loc.data(), 0, static_cast<size_t>(j_len) * P * sizeof(float));
+
+                        const float* const x_j_ptr = x_rm_ptr + static_cast<size_t>(j0) * P;
+
+                        const int i_diag_end = std::min(r_hi, j1);
+                        for (int i = i_start; i < i_diag_end; ++i) {
+                            const GrmFp16* src_i = band_base + (static_cast<size_t>(i) * (i + 1) / 2 - band_elem_lo) + j0;
+                            const int len = i - j0;
+                            packed_f16_kernel_1row<P>(
+                                src_i, len, x_j_ptr,
+                                x_rm_ptr + static_cast<size_t>(i) * P,
+                                y_row_ptr + static_cast<size_t>(i - rs) * P,
+                                y_col_loc.data(), use_avx512);
+                        }
+
+                        int i = std::max(i_start, j1);
+                        for (; i + 3 < r_hi; i += 4) {
+                            const GrmFp16* s0 = band_base + (static_cast<size_t>(i) * (i + 1) / 2 - band_elem_lo) + j0;
+                            const GrmFp16* s1 = band_base + (static_cast<size_t>(i + 1) * (i + 2) / 2 - band_elem_lo) + j0;
+                            const GrmFp16* s2 = band_base + (static_cast<size_t>(i + 2) * (i + 3) / 2 - band_elem_lo) + j0;
+                            const GrmFp16* s3 = band_base + (static_cast<size_t>(i + 3) * (i + 4) / 2 - band_elem_lo) + j0;
+                            packed_f16_kernel_4row<P>(
+                                s0, s1, s2, s3, j_len, x_j_ptr,
+                                x_rm_ptr + static_cast<size_t>(i) * P,
+                                y_row_ptr + static_cast<size_t>(i - rs) * P,
+                                y_col_loc.data(), use_avx512);
+                        }
+                        for (; i < r_hi; ++i) {
+                            const GrmFp16* src_i = band_base + (static_cast<size_t>(i) * (i + 1) / 2 - band_elem_lo) + j0;
+                            packed_f16_kernel_1row<P>(
+                                src_i, j_len, x_j_ptr,
+                                x_rm_ptr + static_cast<size_t>(i) * P,
+                                y_row_ptr + static_cast<size_t>(i - rs) * P,
+                                y_col_loc.data(), use_avx512);
+                        }
+
+                        {
+                            std::lock_guard<std::mutex> lk(slab_locks[static_cast<size_t>(s)]);
+                            float* __restrict__ dst = y_col_ptr + static_cast<size_t>(j0) * P;
+                            const float* __restrict__ src = y_col_loc.data();
+                            const size_t cnt = static_cast<size_t>(j_len) * P;
+                            #pragma omp simd
+                            for (size_t idx = 0; idx < cnt; ++idx) {
+                                dst[idx] += src[idx];
+                            }
+                        }
+                    }
+                }
+
+                #pragma omp barrier
+
+                for (int idx = c_lo; idx < c_hi; ++idx) {
+                    const float* __restrict__ yc = y_col_ptr + static_cast<size_t>(idx) * P;
+                    if (idx >= rs && idx < rs + rows_i) {
+                        const float* __restrict__ yr = y_row_ptr + static_cast<size_t>(idx - rs) * P;
+                        for (int d = 0; d < p_len; ++d) {
+                            Y_ptr[idx + static_cast<Eigen::Index>(p0 + d) * ldY] += yc[d] + yr[d];
+                        }
+                    } else {
+                        for (int d = 0; d < p_len; ++d) {
+                            Y_ptr[idx + static_cast<Eigen::Index>(p0 + d) * ldY] += yc[d];
+                        }
+                    }
+                }
+            }
+        }
+        if (sweep) sweep->release(b);
+    }
+}
+
+} // namespace detail
+
+inline void ChunkedGrmReader::symm_f32_fused_stream(
+    const Eigen::Ref<const Eigen::MatrixXf>& X,
+    Eigen::MatrixXf& Y,
+    double* trace_K_out,
+    double* trace_K2_out) const
+{
+    if (!is_fp16_ || !kp_is_identity_) {
+        throw std::runtime_error("symm_f32_fused_stream requires identity-order .grm.f16.");
+    }
+    if (trace_K_out)  *trace_K_out  = f16_hdr_.trace_K;
+    if (trace_K2_out) *trace_K2_out = f16_hdr_.trace_K2;
+    const int n = static_cast<int>(kp_.size());
+    const int cols = static_cast<int>(X.cols());
+    if (n == 0 || cols == 0) return;
+
+    const std::vector<int> bands = compute_row_bands(std::min(n, 65536));
+    auto sweep = begin_sweep(bands);
+    const int max_t = std::max(1, omp_get_max_threads());
+    const int bg_readers = (direct_fd_ >= 0) ? read_cfg_.read_threads : 1;
+    const int use_nt = std::clamp(sweep ? std::max(1, max_t - bg_readers) : max_t, 1, n);
+
+    auto acquire_band = [&](int /*b*/, int rs, int re) -> std::pair<const GrmFp16*, size_t> {
+        if (!sweep) {
+            load_band_exact_into_slot(0, rs, re);
+            active_buf_ = 0;
+        }
+        const int slot = active_buf_;
+        const auto* base = reinterpret_cast<const GrmFp16*>(band_data(slot));
+        const size_t lo = static_cast<size_t>(band_lo_[static_cast<size_t>(slot)]) *
+                          (band_lo_[static_cast<size_t>(slot)] + 1) / 2ULL;
+        return {base, lo};
+    };
+
+    if (cols <= 16) {
+        detail::packed_f16_symm_panel_loop_stream<16>(
+            n, cols, fused_j_block_, bands, use_nt, sweep.get(), acquire_band,
+            diag_f32_.data(), X.data(), X.outerStride(), Y.data(), Y.outerStride());
+    } else {
+        detail::packed_f16_symm_panel_loop_stream<32>(
+            n, cols, fused_j_block_, bands, use_nt, sweep.get(), acquire_band,
+            diag_f32_.data(), X.data(), X.outerStride(), Y.data(), Y.outerStride());
+    }
+}
+
+inline void ChunkedGrmReader::symm_large_k_stream(
+    const float* X_ptr, gcta_blas_int ldX,
+    const uint16_t* X_bf16_pre,
+    int cols,
+    float* Y_ptr, gcta_blas_int ldY,
+    bool use_bf16,
+    int band_rows,
+    int col_chunk,
+    double* trace_K_out,
+    double* trace_K2_out,
+    gcta_chunked::MatvecStats* stats,
+    bool x_16_is_fp16) const
+{
+    if (!is_fp16_ || !kp_is_identity_) {
+        throw std::runtime_error("symm_large_k_stream requires identity-order .grm.f16.");
+    }
+    if (trace_K_out)  *trace_K_out  = f16_hdr_.trace_K;
+    if (trace_K2_out) *trace_K2_out = f16_hdr_.trace_K2;
+    const int n = static_cast<int>(kp_.size());
+    if (n <= 0 || cols <= 0) return;
+
+    gcta_chunked::detail::parallel_zero_colmajor(Y_ptr, ldY, n, cols);
+    if (use_bf16) strip_scratch_f32_.reset(); else strip_scratch_bf16_.reset();
+
+    std::unique_ptr<gcta_chunked::TileSweep> sweep;
+    detail::run_fp16_grm_symm_large_k(
+        n, diag_f32_.data(), X_ptr, ldX, X_bf16_pre, cols, Y_ptr, ldY,
+        use_bf16, band_rows, col_chunk, /*max_gpu_panels=*/gcta_chunked::kMaxDiskStreamGpuPanels,
+        strip_scratch_bf16_, strip_scratch_f32_, stats,
+        [&](int H) {
+            std::vector<int> bands = compute_row_bands(H);
+            const int bg_readers = (direct_fd_ >= 0) ? read_cfg_.read_threads : 1;
+            const int unpack_nt = (bands.size() > 2)
+                ? std::max(1, omp_get_max_threads() - bg_readers)
+                : std::max(1, omp_get_max_threads());
+            return std::make_pair(std::move(bands), unpack_nt);
+        },
+        [&](const std::vector<int>& bands) { sweep = begin_sweep(bands); },
+        [&]() { sweep.reset(); },
+        [&](int b, int rs, int re) {
+            if (sweep) {
+                sweep->acquire(b);
+            } else {
+                load_band_exact_into_slot(0, rs, re);
+                active_buf_ = 0;
+            }
+            const int slot = active_buf_;
+            const GrmFp16* const band_base = reinterpret_cast<const GrmFp16*>(band_data(slot));
+            const size_t band_elem_lo = static_cast<size_t>(band_lo_[static_cast<size_t>(slot)]) *
+                                        (band_lo_[static_cast<size_t>(slot)] + 1) / 2ULL;
+            return std::make_pair(band_base, band_elem_lo);
+        },
+        [&](int b) { if (sweep) sweep->release(b); },
+        x_16_is_fp16);
+}
 
 inline PackedGrmFp16Handle load_packed_grm_fp16(
     const std::string& grm_prefix,
@@ -1819,7 +3595,8 @@ inline PackedGrmFp16Handle load_packed_grm_fp16(
     bool need_m_snps = false,
     const std::string& caller_flag = "--grm-fp16",
     size_t grm_read_chunk_bytes = kDefaultGrmIoSlotBytes,
-    const std::vector<std::string>* preloaded_grm_ids = nullptr)
+    const std::vector<std::string>* preloaded_grm_ids = nullptr,
+    bool direct_identity_f16 = true)
 {
     LOGGER.ts("grm_fp16");
     using std::to_string;
@@ -1874,11 +3651,17 @@ inline PackedGrmFp16Handle load_packed_grm_fp16(
         detail::validate_f32_bin_size(fd, resolved.data_path, n_grm);
     }
 
+    const bool use_header_traces = is_native_f16 && is_identity && ((hdr.flags & kGrmF16FlagHasTraces) != 0);
+    const bool use_direct_identity_f16 = direct_identity_f16 && is_native_f16 && is_identity && use_header_traces;
+
     const size_t tri_n = static_cast<size_t>(n) * (n + 1) / 2;
     const double packed_gb = static_cast<double>(tri_n * sizeof(GrmFp16)) / 1e9;
     LOGGER.i(0, caller_flag + ": loading [" + resolved.data_path + "] into packed fp16 lower triangle (" +
                 to_string(packed_gb) + " GB for n=" + to_string(n) +
-                (is_native_f16 ? ", native .grm.f16 direct stream" : ", converting float32 -> fp16") + ") ...");
+                (use_direct_identity_f16
+                    ? ", native .grm.f16 direct pread"
+                    : (is_native_f16 ? ", native .grm.f16 async stream" : ", converting float32 -> fp16")) +
+                ") ...");
 
     // Uninitialized allocation with parallel OpenMP first-touch distributes pages across NUMA nodes.
     AlignedUniquePtr<GrmFp16, 64> packed = make_aligned_uninitialized<GrmFp16, 64>(tri_n);
@@ -1900,192 +3683,252 @@ inline PackedGrmFp16Handle load_packed_grm_fp16(
         }
     }
 
-    const bool use_header_traces = is_native_f16 && is_identity && ((hdr.flags & kGrmF16FlagHasTraces) != 0);
     double tr_K  = use_header_traces ? hdr.trace_K : 0.0;
     double tr_K2 = use_header_traces ? hdr.trace_K2 : 0.0;
 
-    const size_t slot_bytes = std::clamp<size_t>(grm_read_chunk_bytes, 1ULL << 20, kMaxAsyncGrmSlotBytes);
-    const size_t max_elems_per_chunk = std::max<size_t>(1, slot_bytes / elem_bytes);
+    if (use_direct_identity_f16) {
+        struct ScopedFd {
+            int fd = -1;
+            ~ScopedFd() { if (fd >= 0) ::close(fd); }
+        } fd_guard{fd};
 
-    std::vector<detail::RowChunkPlan> plans;
-    std::vector<std::pair<off_t, size_t>> io_chunks;
-    detail::build_row_chunk_plan(n_grm, &kp, is_identity, max_elems_per_chunk,
-                                 body_off, elem_bytes, plans, io_chunks);
+        if (tri_n > 0) {
+            GrmFp16* const packed_ptr = packed.get();
+            const int use_nt = std::min(std::max(1, omp_get_max_threads()), std::max(1, n));
+            std::vector<int> touch_bounds;
+            #pragma omp parallel num_threads(use_nt)
+            {
+                const int tid = omp_get_thread_num();
+                const int nt  = omp_get_num_threads();
+                #pragma omp single
+                {
+                    touch_bounds = triangular_row_partition(n, nt);
+                }
+                const int num_parts = static_cast<int>(touch_bounds.size()) - 1;
+                const int r_lo = (tid < num_parts) ? touch_bounds[static_cast<size_t>(tid)] : n;
+                const int r_hi = (tid < num_parts) ? touch_bounds[static_cast<size_t>(tid + 1)] : n;
+                const size_t byte_lo = (static_cast<size_t>(r_lo) * (r_lo + 1) / 2) * sizeof(GrmFp16);
+                const size_t byte_hi = (static_cast<size_t>(r_hi) * (r_hi + 1) / 2) * sizeof(GrmFp16);
+                if (byte_lo < byte_hi) {
+                    volatile unsigned char* const vp = reinterpret_cast<volatile unsigned char*>(packed_ptr);
+                    if (tid == 0) vp[byte_lo] = 0;
+                    for (size_t pg = (byte_lo + 4095u) & ~size_t(4095u); pg < byte_hi; pg += 4096u) {
+                        vp[pg] = 0;
+                    }
+                }
+            }
 
-    try {
-        gcta_io::AsyncSeqReader reader(fd, resolved.data_path, std::move(io_chunks),
-                                       /*max_slot_bytes=*/0, /*take_ownership=*/true);
-        GrmFp16* packed_ptr = packed.get();
-        const char* raw_ptr = nullptr;
-        size_t raw_len = 0;
-        size_t plan_idx = 0;
-        while (reader.next_slot(raw_ptr, raw_len)) {
-            const auto& plan = plans[plan_idx++];
-            const int row_cursor = plan.row_lo;
-            const int j_cursor   = plan.j_lo;
-            const int j_end      = plan.j_hi;
-            const size_t row_base_cursor = static_cast<size_t>(row_cursor) * (row_cursor + 1) / 2;
+            const size_t total_bytes = tri_n * sizeof(GrmFp16);
+            const size_t direct_chunk = std::clamp<size_t>(grm_read_chunk_bytes, 1ULL << 20, kMaxIoChunkBytes);
+            char* const dst_bytes = reinterpret_cast<char*>(packed_ptr);
+            try {
+                for (size_t done = 0; done < total_bytes; ) {
+                    const size_t step = std::min(direct_chunk, total_bytes - done);
+                    gcta_io::read_exact_at_throwing(
+                        fd, dst_bytes + done, step, body_off + static_cast<off_t>(done), resolved.data_path);
+                    done += step;
+                }
+            } catch (const std::exception& e) {
+                LOGGER.e(0, std::string("Failed reading GRM [") + resolved.data_path + "]: " + e.what());
+            }
+        }
+    } else {
+        const size_t slot_bytes = std::clamp<size_t>(grm_read_chunk_bytes, 1ULL << 20, kMaxAsyncGrmSlotBytes);
+        const size_t max_elems_per_chunk = std::max<size_t>(1, slot_bytes / elem_bytes);
 
-            if (is_native_f16) {
-                const auto* src_f16 = reinterpret_cast<const GrmFp16*>(raw_ptr);
-                if (is_identity) {
-                    if (use_header_traces) {
-                        // Direct parallel OpenMP memcpy into packed_ (NUMA parallel first-touch,
-                        // zero f32->fp16 conversion, O(1) header traces).
-                        #pragma omp parallel for schedule(static)
+        std::vector<detail::RowChunkPlan> plans;
+        std::vector<std::pair<off_t, size_t>> io_chunks;
+        detail::build_row_chunk_plan(n_grm, &kp, is_identity, max_elems_per_chunk,
+                                     body_off, elem_bytes, plans, io_chunks);
+
+        try {
+            gcta_io::AsyncSeqReader reader(fd, resolved.data_path, std::move(io_chunks),
+                                           /*max_slot_bytes=*/0, /*take_ownership=*/true);
+            const int unpack_nt = std::max(1, omp_get_max_threads() - 1);
+            GrmFp16* packed_ptr = packed.get();
+            const char* raw_ptr = nullptr;
+            size_t raw_len = 0;
+            size_t plan_idx = 0;
+            while (reader.next_slot(raw_ptr, raw_len)) {
+                const auto& plan = plans[plan_idx++];
+                const int row_cursor = plan.row_lo;
+                const int j_cursor   = plan.j_lo;
+                const int j_end      = plan.j_hi;
+                const size_t row_base_cursor = static_cast<size_t>(row_cursor) * (row_cursor + 1) / 2;
+                const int rows_in_chunk = j_end - j_cursor;
+                const int dyn_chunk = std::clamp(rows_in_chunk / std::max(1, unpack_nt * 4), 1, 16);
+
+                if (is_native_f16) {
+                    const auto* src_f16 = reinterpret_cast<const GrmFp16*>(raw_ptr);
+                    if (is_identity) {
+                        if (use_header_traces) {
+                            // Flat byte-slice memcpy into packed_ (NUMA parallel first-touch, zero copy per row).
+                            char* const dst_base = reinterpret_cast<char*>(packed_ptr + row_base_cursor);
+                            const size_t total_bytes = raw_len;
+                            if (unpack_nt > 1 && total_bytes >= (256ULL << 10)) {
+                                #pragma omp parallel num_threads(unpack_nt)
+                                {
+                                    const int tid = omp_get_thread_num();
+                                    const int nt  = omp_get_num_threads();
+                                    const size_t lo = ((total_bytes * static_cast<size_t>(tid)) / static_cast<size_t>(nt)) & ~size_t(63);
+                                    const size_t hi = (tid + 1 == nt)
+                                        ? total_bytes
+                                        : (((total_bytes * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nt)) & ~size_t(63));
+                                    if (hi > lo) {
+                                        std::memcpy(dst_base + lo, raw_ptr + lo, hi - lo);
+                                    }
+                                }
+                            } else if (total_bytes > 0) {
+                                std::memcpy(dst_base, raw_ptr, total_bytes);
+                            }
+                        } else {
+                            #pragma omp parallel for num_threads(unpack_nt) reduction(+:tr_K, tr_K2) schedule(dynamic, dyn_chunk)
+                            for (int j = j_cursor; j < j_end; ++j) {
+                                const size_t dst_off = static_cast<size_t>(j) * (j + 1) / 2;
+                                const GrmFp16* __restrict__ src_row = src_f16 + (dst_off - row_base_cursor);
+                                GrmFp16* __restrict__ dst_row = packed_ptr + dst_off;
+                                std::memcpy(dst_row, src_row, static_cast<size_t>(j + 1) * sizeof(GrmFp16));
+                                double row_off_sq = 0.0;
+                                #pragma omp simd reduction(+:row_off_sq)
+                                for (int i = 0; i < j; ++i) {
+                                    const double vd = static_cast<double>(fp16_to_f32(src_row[i]));
+                                    row_off_sq += vd * vd;
+                                }
+                                const double diag_d = static_cast<double>(diag_f32[j]);
+                                tr_K  += diag_d;
+                                tr_K2 += diag_d * diag_d + 2.0 * row_off_sq;
+                            }
+                        }
+                    } else if (!kp_runs.empty()) {
+                        #pragma omp parallel for num_threads(unpack_nt) reduction(+:tr_K, tr_K2) schedule(dynamic, dyn_chunk)
                         for (int j = j_cursor; j < j_end; ++j) {
-                            const size_t dst_off = static_cast<size_t>(j) * (j + 1) / 2;
-                            const size_t src_off = dst_off - row_base_cursor;
-                            std::memcpy(packed_ptr + dst_off, src_f16 + src_off,
-                                        static_cast<size_t>(j + 1) * sizeof(GrmFp16));
+                            const int r_grm = kp[static_cast<size_t>(j)];
+                            const GrmFp16* __restrict__ src_row = src_f16 +
+                                (static_cast<size_t>(r_grm) * (r_grm + 1) / 2 - row_base_cursor);
+                            GrmFp16* __restrict__ dst_row = packed_ptr +
+                                static_cast<size_t>(j) * (j + 1) / 2;
+                            double row_off_sq = 0.0;
+                            for (const KpRun& r : kp_runs) {
+                                if (r.dst_start >= j) break;
+                                const int cnt = std::min(r.len, j - r.dst_start);
+                                const GrmFp16* __restrict__ src_seg = src_row + r.src_start;
+                                GrmFp16* __restrict__ dst_seg = dst_row + r.dst_start;
+                                std::memcpy(dst_seg, src_seg, static_cast<size_t>(cnt) * sizeof(GrmFp16));
+                                #pragma omp simd reduction(+:row_off_sq)
+                                for (int k = 0; k < cnt; ++k) {
+                                    const double vd = static_cast<double>(fp16_to_f32(src_seg[k]));
+                                    row_off_sq += vd * vd;
+                                }
+                            }
+                            dst_row[j] = src_row[r_grm];
+                            const double diag_d = static_cast<double>(diag_f32[j]);
+                            tr_K  += diag_d;
+                            tr_K2 += diag_d * diag_d + 2.0 * row_off_sq;
                         }
                     } else {
-                        #pragma omp parallel for reduction(+:tr_K, tr_K2) schedule(dynamic, 64)
+                        #pragma omp parallel for num_threads(unpack_nt) reduction(+:tr_K, tr_K2) schedule(dynamic, dyn_chunk)
                         for (int j = j_cursor; j < j_end; ++j) {
-                            const size_t dst_off = static_cast<size_t>(j) * (j + 1) / 2;
-                            const GrmFp16* __restrict__ src_row = src_f16 + (dst_off - row_base_cursor);
-                            GrmFp16* __restrict__ dst_row = packed_ptr + dst_off;
-                            std::memcpy(dst_row, src_row, static_cast<size_t>(j + 1) * sizeof(GrmFp16));
+                            const int r_grm = kp[static_cast<size_t>(j)];
+                            const GrmFp16* __restrict__ src_row = src_f16 +
+                                (static_cast<size_t>(r_grm) * (r_grm + 1) / 2 - row_base_cursor);
+                            GrmFp16* __restrict__ dst_row = packed_ptr +
+                                static_cast<size_t>(j) * (j + 1) / 2;
                             double row_off_sq = 0.0;
-                            #pragma omp simd reduction(+:row_off_sq)
                             for (int i = 0; i < j; ++i) {
-                                const double vd = static_cast<double>(fp16_to_f32(src_row[i]));
+                                const GrmFp16 h = src_row[kp[static_cast<size_t>(i)]];
+                                dst_row[i] = h;
+                                const double vd = static_cast<double>(fp16_to_f32(h));
                                 row_off_sq += vd * vd;
                             }
+                            dst_row[j] = src_row[r_grm];
                             const double diag_d = static_cast<double>(diag_f32[j]);
                             tr_K  += diag_d;
                             tr_K2 += diag_d * diag_d + 2.0 * row_off_sq;
                         }
                     }
-                } else if (!kp_runs.empty()) {
-                    #pragma omp parallel for reduction(+:tr_K, tr_K2) schedule(dynamic, 64)
-                    for (int j = j_cursor; j < j_end; ++j) {
-                        const int r_grm = kp[static_cast<size_t>(j)];
-                        const GrmFp16* __restrict__ src_row = src_f16 +
-                            (static_cast<size_t>(r_grm) * (r_grm + 1) / 2 - row_base_cursor);
-                        GrmFp16* __restrict__ dst_row = packed_ptr +
-                            static_cast<size_t>(j) * (j + 1) / 2;
-                        double row_off_sq = 0.0;
-                        for (const KpRun& r : kp_runs) {
-                            if (r.dst_start >= j) break;
-                            const int cnt = std::min(r.len, j - r.dst_start);
-                            const GrmFp16* __restrict__ src_seg = src_row + r.src_start;
-                            GrmFp16* __restrict__ dst_seg = dst_row + r.dst_start;
-                            std::memcpy(dst_seg, src_seg, static_cast<size_t>(cnt) * sizeof(GrmFp16));
-                            #pragma omp simd reduction(+:row_off_sq)
-                            for (int k = 0; k < cnt; ++k) {
-                                const double vd = static_cast<double>(fp16_to_f32(src_seg[k]));
-                                row_off_sq += vd * vd;
-                            }
-                        }
-                        dst_row[j] = src_row[r_grm];
-                        const double diag_d = static_cast<double>(diag_f32[j]);
-                        tr_K  += diag_d;
-                        tr_K2 += diag_d * diag_d + 2.0 * row_off_sq;
-                    }
                 } else {
-                    #pragma omp parallel for reduction(+:tr_K, tr_K2) schedule(dynamic, 64)
-                    for (int j = j_cursor; j < j_end; ++j) {
-                        const int r_grm = kp[static_cast<size_t>(j)];
-                        const GrmFp16* __restrict__ src_row = src_f16 +
-                            (static_cast<size_t>(r_grm) * (r_grm + 1) / 2 - row_base_cursor);
-                        GrmFp16* __restrict__ dst_row = packed_ptr +
-                            static_cast<size_t>(j) * (j + 1) / 2;
-                        double row_off_sq = 0.0;
-                        for (int i = 0; i < j; ++i) {
-                            const GrmFp16 h = src_row[kp[static_cast<size_t>(i)]];
-                            dst_row[i] = h;
-                            const double vd = static_cast<double>(fp16_to_f32(h));
-                            row_off_sq += vd * vd;
-                        }
-                        dst_row[j] = src_row[r_grm];
-                        const double diag_d = static_cast<double>(diag_f32[j]);
-                        tr_K  += diag_d;
-                        tr_K2 += diag_d * diag_d + 2.0 * row_off_sq;
-                    }
-                }
-            } else {
-                const auto* src_f32 = reinterpret_cast<const float*>(raw_ptr);
-                if (is_identity) {
-                    #pragma omp parallel for reduction(+:tr_K, tr_K2) schedule(dynamic, 64)
-                    for (int j = j_cursor; j < j_end; ++j) {
-                        const float* __restrict__ src_row = src_f32 +
-                            (static_cast<size_t>(j) * (j + 1) / 2 - row_base_cursor);
-                        GrmFp16* __restrict__ dst_row = packed_ptr +
-                            static_cast<size_t>(j) * (j + 1) / 2;
-                        double row_off_sq = 0.0;
-                        #pragma omp simd reduction(+:row_off_sq)
-                        for (int i = 0; i < j; ++i) {
-                            const float v = src_row[i];
-                            dst_row[i] = f32_to_fp16(v);
-                            const double vd = static_cast<double>(v);
-                            row_off_sq += vd * vd;
-                        }
-                        const float diag_v = src_row[j];
-                        dst_row[j] = f32_to_fp16(diag_v);
-                        diag_f32[j] = diag_v;
-                        const double diag_d = static_cast<double>(diag_v);
-                        tr_K  += diag_d;
-                        tr_K2 += diag_d * diag_d + 2.0 * row_off_sq;
-                    }
-                } else if (!kp_runs.empty()) {
-                    #pragma omp parallel for reduction(+:tr_K, tr_K2) schedule(dynamic, 64)
-                    for (int j = j_cursor; j < j_end; ++j) {
-                        const int r_grm = kp[static_cast<size_t>(j)];
-                        const float* __restrict__ src_row = src_f32 +
-                            (static_cast<size_t>(r_grm) * (r_grm + 1) / 2 - row_base_cursor);
-                        GrmFp16* __restrict__ dst_row = packed_ptr +
-                            static_cast<size_t>(j) * (j + 1) / 2;
-                        double row_off_sq = 0.0;
-                        for (const KpRun& r : kp_runs) {
-                            if (r.dst_start >= j) break;
-                            const int cnt = std::min(r.len, j - r.dst_start);
-                            const float* __restrict__ src_seg = src_row + r.src_start;
-                            GrmFp16* __restrict__ dst_seg = dst_row + r.dst_start;
+                    const auto* src_f32 = reinterpret_cast<const float*>(raw_ptr);
+                    if (is_identity) {
+                        #pragma omp parallel for num_threads(unpack_nt) reduction(+:tr_K, tr_K2) schedule(dynamic, dyn_chunk)
+                        for (int j = j_cursor; j < j_end; ++j) {
+                            const float* __restrict__ src_row = src_f32 +
+                                (static_cast<size_t>(j) * (j + 1) / 2 - row_base_cursor);
+                            GrmFp16* __restrict__ dst_row = packed_ptr +
+                                static_cast<size_t>(j) * (j + 1) / 2;
+                            double row_off_sq = 0.0;
                             #pragma omp simd reduction(+:row_off_sq)
-                            for (int k = 0; k < cnt; ++k) {
-                                const float v = src_seg[k];
-                                dst_seg[k] = f32_to_fp16(v);
+                            for (int i = 0; i < j; ++i) {
+                                const float v = src_row[i];
+                                dst_row[i] = f32_to_fp16(v);
                                 const double vd = static_cast<double>(v);
                                 row_off_sq += vd * vd;
                             }
+                            const float diag_v = src_row[j];
+                            dst_row[j] = f32_to_fp16(diag_v);
+                            diag_f32[j] = diag_v;
+                            const double diag_d = static_cast<double>(diag_v);
+                            tr_K  += diag_d;
+                            tr_K2 += diag_d * diag_d + 2.0 * row_off_sq;
                         }
-                        const float diag_v = src_row[r_grm];
-                        dst_row[j] = f32_to_fp16(diag_v);
-                        diag_f32[j] = diag_v;
-                        const double diag_d = static_cast<double>(diag_v);
-                        tr_K  += diag_d;
-                        tr_K2 += diag_d * diag_d + 2.0 * row_off_sq;
-                    }
-                } else {
-                    #pragma omp parallel for reduction(+:tr_K, tr_K2) schedule(dynamic, 64)
-                    for (int j = j_cursor; j < j_end; ++j) {
-                        const int r_grm = kp[static_cast<size_t>(j)];
-                        const float* __restrict__ src_row = src_f32 +
-                            (static_cast<size_t>(r_grm) * (r_grm + 1) / 2 - row_base_cursor);
-                        GrmFp16* __restrict__ dst_row = packed_ptr +
-                            static_cast<size_t>(j) * (j + 1) / 2;
-                        double row_off_sq = 0.0;
-                        for (int i = 0; i < j; ++i) {
-                            const float v = src_row[kp[static_cast<size_t>(i)]];
-                            dst_row[i] = f32_to_fp16(v);
-                            const double vd = static_cast<double>(v);
-                            row_off_sq += vd * vd;
+                    } else if (!kp_runs.empty()) {
+                        #pragma omp parallel for num_threads(unpack_nt) reduction(+:tr_K, tr_K2) schedule(dynamic, dyn_chunk)
+                        for (int j = j_cursor; j < j_end; ++j) {
+                            const int r_grm = kp[static_cast<size_t>(j)];
+                            const float* __restrict__ src_row = src_f32 +
+                                (static_cast<size_t>(r_grm) * (r_grm + 1) / 2 - row_base_cursor);
+                            GrmFp16* __restrict__ dst_row = packed_ptr +
+                                static_cast<size_t>(j) * (j + 1) / 2;
+                            double row_off_sq = 0.0;
+                            for (const KpRun& r : kp_runs) {
+                                if (r.dst_start >= j) break;
+                                const int cnt = std::min(r.len, j - r.dst_start);
+                                const float* __restrict__ src_seg = src_row + r.src_start;
+                                GrmFp16* __restrict__ dst_seg = dst_row + r.dst_start;
+                                #pragma omp simd reduction(+:row_off_sq)
+                                for (int k = 0; k < cnt; ++k) {
+                                    const float v = src_seg[k];
+                                    dst_seg[k] = f32_to_fp16(v);
+                                    const double vd = static_cast<double>(v);
+                                    row_off_sq += vd * vd;
+                                }
+                            }
+                            const float diag_v = src_row[r_grm];
+                            dst_row[j] = f32_to_fp16(diag_v);
+                            diag_f32[j] = diag_v;
+                            const double diag_d = static_cast<double>(diag_v);
+                            tr_K  += diag_d;
+                            tr_K2 += diag_d * diag_d + 2.0 * row_off_sq;
                         }
-                        const float diag_v = src_row[r_grm];
-                        dst_row[j] = f32_to_fp16(diag_v);
-                        diag_f32[j] = diag_v;
-                        const double diag_d = static_cast<double>(diag_v);
-                        tr_K  += diag_d;
-                        tr_K2 += diag_d * diag_d + 2.0 * row_off_sq;
+                    } else {
+                        #pragma omp parallel for num_threads(unpack_nt) reduction(+:tr_K, tr_K2) schedule(dynamic, dyn_chunk)
+                        for (int j = j_cursor; j < j_end; ++j) {
+                            const int r_grm = kp[static_cast<size_t>(j)];
+                            const float* __restrict__ src_row = src_f32 +
+                                (static_cast<size_t>(r_grm) * (r_grm + 1) / 2 - row_base_cursor);
+                            GrmFp16* __restrict__ dst_row = packed_ptr +
+                                static_cast<size_t>(j) * (j + 1) / 2;
+                            double row_off_sq = 0.0;
+                            for (int i = 0; i < j; ++i) {
+                                const float v = src_row[kp[static_cast<size_t>(i)]];
+                                dst_row[i] = f32_to_fp16(v);
+                                const double vd = static_cast<double>(v);
+                                row_off_sq += vd * vd;
+                            }
+                            const float diag_v = src_row[r_grm];
+                            dst_row[j] = f32_to_fp16(diag_v);
+                            diag_f32[j] = diag_v;
+                            const double diag_d = static_cast<double>(diag_v);
+                            tr_K  += diag_d;
+                            tr_K2 += diag_d * diag_d + 2.0 * row_off_sq;
+                        }
                     }
                 }
+                reader.release_slot();
             }
-            reader.release_slot();
+            reader.stop();
+        } catch (const std::exception& e) {
+            LOGGER.e(0, std::string("Failed reading GRM [") + resolved.data_path + "]: " + e.what());
         }
-        reader.stop();
-    } catch (const std::exception& e) {
-        LOGGER.e(0, std::string("Failed reading GRM [") + resolved.data_path + "]: " + e.what());
     }
 
     LOGGER.i(0, std::string("The ") + (is_native_f16 ? ".grm.f16" : ".grm.bin") +
@@ -2095,6 +3938,7 @@ inline PackedGrmFp16Handle load_packed_grm_fp16(
     handle.chunk_rows = std::min(n, 4096);
     handle.trace_K = tr_K;
     handle.trace_K2 = tr_K2;
+    handle.id_hash = (is_native_f16 && is_identity) ? hdr.id_hash : 0ULL;
     if (need_m_snps) {
         handle.m_snps = is_native_f16 ? hdr.m_snps_mean : read_grm_N_mean(grm_prefix, n_grm, /*prefer_fp16=*/true);
     } else {
@@ -2132,8 +3976,27 @@ inline PackedGrmFp16Handle load_packed_grm_fp16(
     handle.reader_f32.release_fn = [file]() {
         file->release_scratch();
     };
+    handle.reader_f32.fused_symm_fn = [file](const Eigen::Ref<const Eigen::MatrixXf>& X,
+                                             Eigen::MatrixXf& Y,
+                                             double* tr_K_out,
+                                             double* tr_K2_out) {
+        file->symm_f32_fused(X, Y, tr_K_out, tr_K2_out);
+    };
+    handle.reader_f32.large_k_symm_fn = [file](const float* X_ptr, gcta_blas_int ldX,
+                                               const uint16_t* X_bf16_pre,
+                                               int cols,
+                                               float* Y_ptr, gcta_blas_int ldY,
+                                               bool use_bf16,
+                                               int band_rows, int col_chunk,
+                                               double* tr_K_out, double* tr_K2_out,
+                                               gcta_chunked::MatvecStats* stats) {
+        file->symm_large_k(X_ptr, ldX, X_bf16_pre, cols, Y_ptr, ldY, use_bf16,
+                           band_rows, col_chunk, tr_K_out, tr_K2_out, stats,
+                           gcta_cpu_detail::prepacked_16_is_fp16_tls());
+    };
     // Avoid small-k tile starvation in PCA rSVD (k_ext < 256): use 8192-row tiles.
     handle.reader_f32.small_k_block_size = std::min(n, 8192);
+    handle.reader_f32.fused_max_k = 128;
 
     return handle;
 }
@@ -2230,6 +4093,7 @@ inline void load_and_subset_grm_upper(
         try {
             gcta_io::AsyncSeqReader reader(fd, resolved.data_path, std::move(io_chunks),
                                            /*max_slot_bytes=*/0, /*take_ownership=*/true);
+            const int unpack_nt = std::max(1, omp_get_max_threads() - 1);
             const char* raw_ptr = nullptr;
             size_t raw_len = 0;
             size_t plan_idx = 0;
@@ -2239,11 +4103,13 @@ inline void load_and_subset_grm_upper(
                 const int j_cursor   = plan.j_lo;
                 const int j_end      = plan.j_hi;
                 const size_t row_base_cursor = static_cast<size_t>(row_cursor) * (row_cursor + 1) / 2;
+                const int rows_in_chunk = j_end - j_cursor;
+                const int dyn_chunk = std::clamp(rows_in_chunk / std::max(1, unpack_nt * 4), 1, 16);
 
                 if (is_f16) {
                     const auto* chunk_f16 = reinterpret_cast<const GrmFp16*>(raw_ptr);
                     if (!kp_runs.empty()) {
-                        #pragma omp parallel for reduction(+:tr_K, tr_K2) schedule(dynamic, 64)
+                        #pragma omp parallel for num_threads(unpack_nt) reduction(+:tr_K, tr_K2) schedule(dynamic, dyn_chunk)
                         for (int j = j_cursor; j < j_end; ++j) {
                             const int r_grm = kp[static_cast<size_t>(j)];
                             const GrmFp16* __restrict__ row_ptr = chunk_f16 +
@@ -2279,7 +4145,7 @@ inline void load_and_subset_grm_upper(
                             }
                         }
                     } else {
-                        #pragma omp parallel for reduction(+:tr_K, tr_K2) schedule(dynamic, 64)
+                        #pragma omp parallel for num_threads(unpack_nt) reduction(+:tr_K, tr_K2) schedule(dynamic, dyn_chunk)
                         for (int j = j_cursor; j < j_end; ++j) {
                             const int r_grm = kp[static_cast<size_t>(j)];
                             const GrmFp16* row_ptr = chunk_f16 +
@@ -2306,7 +4172,7 @@ inline void load_and_subset_grm_upper(
                 } else {
                     const auto* chunk_f32 = reinterpret_cast<const float*>(raw_ptr);
                     if (!kp_runs.empty()) {
-                        #pragma omp parallel for reduction(+:tr_K, tr_K2) schedule(dynamic, 64)
+                        #pragma omp parallel for num_threads(unpack_nt) reduction(+:tr_K, tr_K2) schedule(dynamic, dyn_chunk)
                         for (int j = j_cursor; j < j_end; ++j) {
                             const int r_grm = kp[static_cast<size_t>(j)];
                             const float* __restrict__ row_ptr = chunk_f32 +
@@ -2354,7 +4220,7 @@ inline void load_and_subset_grm_upper(
                             }
                         }
                     } else {
-                        #pragma omp parallel for reduction(+:tr_K, tr_K2) schedule(dynamic, 64)
+                        #pragma omp parallel for num_threads(unpack_nt) reduction(+:tr_K, tr_K2) schedule(dynamic, dyn_chunk)
                         for (int j = j_cursor; j < j_end; ++j) {
                             const int r_grm = kp[static_cast<size_t>(j)];
                             const float* row_ptr = chunk_f32 +
@@ -2407,7 +4273,8 @@ inline void load_and_subset_grm_upper(
     G_out.resize(n, n);
     double tr_K = 0.0;
     double tr_K2 = 0.0;
-    #pragma omp parallel for reduction(+:tr_K, tr_K2) schedule(dynamic, 64)
+    const int fallback_dyn_chunk = std::clamp(n / std::max(1, omp_get_max_threads() * 4), 1, 16);
+    #pragma omp parallel for reduction(+:tr_K, tr_K2) schedule(dynamic, fallback_dyn_chunk)
     for (int j = 0; j < n; ++j) {
         const int src_col = kp[static_cast<size_t>(j)];
         double row_off_sq = 0.0;

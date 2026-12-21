@@ -18,10 +18,15 @@ using ::RemlAlg;
 using ::WoodburyBasisSpec;
 
 enum class GrmAlg : int { Standard = 0, VanRaden = 1 };
+enum class GrmStripLayout : uint8_t { ColMajor = 0, RowMajor = 1 };
+enum class GrmDiagMode : uint8_t { Syrk = 0, Fused = 1 };
 enum class PcaApprox : uint8_t { Lanczos = 1, rSVD = 2 };
+enum class PcaMatvecMode : uint8_t { Auto = 0, Fused = 1, Tiled = 2 };
+enum class PcaLoadMode : uint8_t { Auto = 0, Direct = 1, Async = 2 };
 enum class SvdMethod : uint8_t { Power = 0, Nystrom = 1 };
 enum class GenoModel : uint8_t { Additive = 0, Dominance = 1, NonAdditive = 2 };
 enum class EigenvecFormat : uint8_t { Text = 0, Bin32 = 1, Bin16 = 2, Both = 3 };
+enum class GpuCliMode : uint8_t { Auto = 0, On = 1, Off = 2 };
 
 constexpr const char* geno_model_name(GenoModel m) {
     switch (m) {
@@ -36,6 +41,9 @@ struct GlobalOptions {
     std::optional<std::string> out;
     std::optional<int> threads;  // nullopt = unset (fall back to OMP_NUM_THREADS or 1)
     bool verbose = false;
+    std::optional<GpuCliMode> gpu_mode;  // nullopt = auto (or $GCTA_GPU)
+    std::optional<int> gpu_device;
+    std::optional<double> gpu_vram_gb;
 
     std::string out_prefix() const { return out.value_or("output"); }
 };
@@ -89,6 +97,12 @@ struct PhenoCovarOptions {
     int covar_maxlevel = 33;
 };
 
+enum class RemlReuseStream { Auto = 0, Off = 1, On = 2 };
+enum class RemlWoodburySolver { Auto = 0, Cholesky = 1, Eigh = 2 };
+enum class RemlQrMode : uint8_t { Auto = 0, Sketched = 1, Standard = 2 };
+enum class RemlSvdFilter : uint8_t { Power = 0, Chebyshev = 1 };
+enum class GrmReadMode : uint8_t { Auto = 0, Buffered = 1, Direct = 2 };
+
 struct RemlOptions {
     std::string grm;
     std::string woodbury_reuse;
@@ -128,6 +142,22 @@ struct RemlOptions {
     std::optional<double> ai_robust_risk;
     bool print_trajectory = false;
     std::optional<uint64_t> seed;
+    std::optional<int> reml_pcg;
+
+    // Hidden developer tuning flags (group("") in CLI)
+    bool reml_profile = false;
+    int reml_matvec_band_rows = 0;
+    int reml_matvec_col_chunk = 0;
+    int reml_qr_power_passes = 0;
+    std::optional<bool> reml_eigh_fp32;
+    int reml_eigh_threads = 0;
+    int reml_io_slot_mb = 256;
+    RemlReuseStream reml_reuse_stream = RemlReuseStream::Auto;
+    RemlWoodburySolver reml_woodbury_solver = RemlWoodburySolver::Auto;
+    RemlQrMode reml_qr_mode = RemlQrMode::Auto;
+    RemlSvdFilter reml_svd_filter = RemlSvdFilter::Power;
+    int grm_read_threads = 0; // 0 = auto (clamp(threads / 12, 1, 8))
+    GrmReadMode grm_read_mode = GrmReadMode::Auto;
 };
 
 struct GrmMakeOptions {
@@ -142,9 +172,20 @@ struct GrmMakeOptions {
     bool alg_explicit = false;
     bool grm_fp16 = false;
     bool fast = false;
+    bool impute_mean = false;
     std::optional<double> tile_budget_gb;
     std::optional<int> n_markers;
     std::optional<double> sparse_cutoff;
+
+    // Hidden developer tuning options (group("") in CLI)
+    std::optional<int> strip_rows;
+    std::optional<GrmStripLayout> strip_layout;
+    std::optional<int> gemm_col_chunk;
+    std::optional<GrmDiagMode> diag_mode;
+    std::optional<int> diag_block;
+    std::optional<int> io_slot_mb;
+    bool legacy_engine = false;
+    bool profile = false;
 };
 
 struct GrmMergeOptions {
@@ -197,7 +238,20 @@ struct PcaOptions {
     std::string keep;
     std::string remove;
     std::optional<uint64_t> seed;
+
+    // Hidden developer tuning options (group("") in CLI)
+    bool pca_profile = false;
+    PcaMatvecMode pca_matvec_mode = PcaMatvecMode::Auto;
+    int pca_fused_max_k = 128;
+    int pca_j_block = 1024;
+    PcaLoadMode pca_load_mode = PcaLoadMode::Auto;
+    int pca_io_slot_mb = 0;   // 0 = default (256 MiB)
+    int pca_tile_size = 0;    // 0 = default (8192 small-k / 4096 large-k)
+    int grm_read_threads = 0; // 0 = auto (clamp(threads / 12, 1, 8))
+    GrmReadMode grm_read_mode = GrmReadMode::Auto;
 };
+
+enum class MlmaReorderQ { Auto = 0, Off = 1, On = 2 };
 
 struct MlmaOptions {
     GenoInputOptions geno;
@@ -215,6 +269,17 @@ struct MlmaOptions {
     GenoModel model = GenoModel::Additive;
     bool log_pval = false;
     bool no_preadj_covar = false;
+
+    // Hidden developer tuning flags
+    bool mlma_profile = false;
+    int mlma_p_budget_mb = 0; // 0 = auto (576 MiB baseline, 1-pass headroom-aware)
+    int mlma_q_rows = 0;      // 0 = auto (scales 8k..32k with thread count & RAM)
+    int mlma_snp_tile = 0;
+    MlmaReorderQ mlma_reorder_q = MlmaReorderQ::Auto;
+    int mlma_block_size = 0;
+    int mlma_sample_tile = 8192;
+    int mlma_ukx_budget_mb = 160;
+    int mlma_tun3_slot_mb = 256;
 };
 
 struct LegacyOptions {
